@@ -3,6 +3,8 @@ Param(
     [Parameter()][Alias('i')][switch]$Install,
     [Parameter()][Alias('h')][switch]$Help,
     [Parameter()][Alias('a')][string]$Architecture,
+    [Parameter()][switch]$SkipRemoteServer,
+    [Parameter()][ValidateSet('stable', 'preview', 'nightly', 'dev')][string]$IconChannel,
     [Parameter()][string]$Name
 )
 
@@ -47,10 +49,12 @@ Pop-Location
 $target = "$Architecture-pc-windows-msvc"
 
 if ($Help) {
-    Write-Output "Usage: test.ps1 [-Install] [-Help]"
+    Write-Output "Usage: bundle-windows.ps1 [-Architecture <x86_64|aarch64>] [-IconChannel <stable|preview|nightly|dev>] [-SkipRemoteServer] [-Install] [-Help]"
     Write-Output "Build the installer for Windows.\n"
     Write-Output "Options:"
     Write-Output "  -Architecture, -a Which architecture to build (x86_64 or aarch64)"
+    Write-Output "  -IconChannel      Override the application icon channel."
+    Write-Output "  -SkipRemoteServer Do not build the Remote Server release artifact."
     Write-Output "  -Install, -i      Run the installer after building."
     Write-Output "  -Help, -h         Show this help message."
     exit 0
@@ -63,11 +67,12 @@ $env:RELEASE_CHANNEL = $channel
 Pop-Location
 
 $appExeName = "Zed"
-$appSetupName = "Zed-$Architecture"
+if (-not $IconChannel) { $IconChannel = $channel }
+$env:ZED_APP_ICON_CHANNEL = $IconChannel
+$appIconName = if ($IconChannel -eq 'stable') { 'app-icon' } else { "app-icon-$IconChannel" }
 switch ($channel) {
     "stable" {
         $appId = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
-        $appIconName = "app-icon"
         $appName = "Zed"
         $appMutex = "Zed-Stable-Instance-Mutex"
         $regValueName = "Zed"
@@ -77,7 +82,6 @@ switch ($channel) {
     }
     "preview" {
         $appId = "{{F70E4811-D0E2-4D88-AC99-D63752799F95}"
-        $appIconName = "app-icon-preview"
         $appName = "Zed Preview"
         $appMutex = "Zed-Preview-Instance-Mutex"
         $regValueName = "ZedPreview"
@@ -87,7 +91,6 @@ switch ($channel) {
     }
     "nightly" {
         $appId = "{{1BDB21D3-14E7-433C-843C-9C97382B2FE0}"
-        $appIconName = "app-icon-nightly"
         $appName = "Zed Nightly"
         $appMutex = "Zed-Nightly-Instance-Mutex"
         $regValueName = "ZedNightly"
@@ -97,7 +100,6 @@ switch ($channel) {
     }
     "dev" {
         $appId = "{{8357632E-24A4-4F32-BA97-E575B4D1FE5D}"
-        $appIconName = "app-icon-dev"
         $appName = "Zed Dev"
         $appMutex = "Zed-Dev-Instance-Mutex"
         $regValueName = "ZedDev"
@@ -191,9 +193,11 @@ function ZipZedAndItsFriendsDebug {
     $items = @(
         ".\$CargoOutDir\zed.pdb",
         ".\$CargoOutDir\cli.pdb",
-        ".\$CargoOutDir\auto_update_helper.pdb",
-        ".\$CargoOutDir\remote_server.pdb"
+        ".\$CargoOutDir\auto_update_helper.pdb"
     )
+    if (-not $SkipRemoteServer) {
+        $items += ".\$CargoOutDir\remote_server.pdb"
+    }
     if ($explorerCommandClsid) {
         $items += ".\$CargoOutDir\explorer_command.pdb"
     }
@@ -345,6 +349,13 @@ function BuildInstaller {
 }
 
 ParseZedWorkspace
+if ([string]::IsNullOrWhiteSpace($env:RELEASE_VERSION)) {
+    throw "Failed to determine the Zed version from Cargo metadata."
+}
+
+$commitHash = git rev-parse --short=8 HEAD
+if ($LASTEXITCODE -ne 0) { throw "Failed to determine the Git commit hash." }
+$appSetupName = "Zed-$env:RELEASE_VERSION-$channel-$($commitHash.Trim())-$Architecture"
 $innoDir = "$env:ZED_WORKSPACE\inno\$Architecture"
 $debugArchive = "$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 $debugStoreKey = "$env:ZED_RELEASE_CHANNEL/zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
@@ -353,7 +364,9 @@ CheckEnvironmentVariables
 PrepareForBundle
 GenerateLicenses
 BuildZedAndItsFriends
-BuildRemoteServer
+if (-not $SkipRemoteServer) {
+    BuildRemoteServer
+}
 if ($explorerCommandClsid) {
     cargo --config .cargo/bundle-config.toml build --release --features $channel --no-default-features --package explorer_command --target $target
     MakeAppx
@@ -373,7 +386,7 @@ if ($buildSuccess) {
     Write-Output "Build successful"
     if ($Install) {
         Write-Output "Installing Zed..."
-        Start-Process -FilePath "$env:ZED_WORKSPACE/target/ZedEditorUserSetup-x64-$env:RELEASE_VERSION.exe"
+        Start-Process -FilePath "$env:ZED_WORKSPACE/target/$appSetupName.exe"
     }
     exit 0
 }

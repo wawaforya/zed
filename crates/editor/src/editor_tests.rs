@@ -2296,7 +2296,8 @@ fn test_fold_at_level_chain_fold(cx: &mut TestAppContext) {
             assert_eq!(
                 editor.display_text(cx),
                 "
-                fn foo(⋯) {⋯}
+                fn foo(⋯
+                ) {⋯}
             "
                 .unindent(),
             );
@@ -2309,7 +2310,8 @@ fn test_fold_at_level_chain_fold(cx: &mut TestAppContext) {
                 fn foo(
                     a: i32,
                 ) {
-                    if true {⋯} else {⋯}
+                    if true {⋯
+                    } else {⋯}
                 }
             "
                 .unindent(),

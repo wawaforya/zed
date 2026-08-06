@@ -1367,7 +1367,6 @@ pub struct GitPanel {
     git_access: Option<Result<GitAccess, SharedString>>,
     git_access_task: Option<Task<()>>,
     commit_menu_handle: PopoverMenuHandle<ContextMenu>,
-    changes_actions_menu_handle: PopoverMenuHandle<ContextMenu>,
     commit_message_model_selector: Entity<LanguageModelSelector>,
     remote_action_menu_handle: PopoverMenuHandle<ContextMenu>,
     changes_mode: ChangesMode,
@@ -1817,7 +1816,6 @@ impl GitPanel {
                 git_access: None,
                 git_access_task: None,
                 commit_menu_handle: PopoverMenuHandle::default(),
-                changes_actions_menu_handle: PopoverMenuHandle::default(),
                 commit_message_model_selector: model_selector,
                 remote_action_menu_handle: PopoverMenuHandle::default(),
                 changes_mode: ChangesMode::Uncommitted,
@@ -6670,10 +6668,6 @@ impl GitPanel {
             .any(|entry| entry.staging.has_unstaged())
     }
 
-    fn primary_changes_action_stages(&self) -> bool {
-        self.entry_count == 0 || self.has_unstaged_changes()
-    }
-
     fn has_tracked_changes(&self) -> bool {
         self.tracked_count > 0
     }
@@ -7234,13 +7228,16 @@ impl GitPanel {
     fn toggle_commit_editor(
         &mut self,
         _: &ToggleCommitEditor,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let was_expanded = self.commit_editor_layout.is_expanded();
         self.commit_editor_layout = match self.commit_editor_layout {
             CommitEditorLayout::Collapsed => CommitEditorLayout::Embedded,
             CommitEditorLayout::Embedded | CommitEditorLayout::Expanded => {
+                if self.commit_editor.read(cx).is_focused(window) {
+                    self.list_focus_handle.focus(window, cx);
+                }
                 CommitEditorLayout::Collapsed
             }
         };
@@ -7270,85 +7267,6 @@ impl GitPanel {
                 })
                 .ok();
         })
-    }
-
-    fn render_git_changes_actions_menu(
-        &self,
-        id: impl Into<ElementId>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let has_tracked_changes = self.has_tracked_changes();
-        let has_staged_tracked_changes = self.has_staged_tracked_changes();
-        let has_staged_changes = self.has_staged_changes();
-        let has_unstaged_changes = self.has_unstaged_changes();
-        let has_new_changes = self.new_count > 0;
-        let has_untracked_files = self.has_untracked_files();
-        let has_stash_items = self.stash_entries.entries.len() > 0;
-        let group_by = GitPanelSettings::get_global(cx).group_by;
-
-        let focus_handle = self.list_focus_handle.clone();
-        let menu_open = self.changes_actions_menu_handle.is_deployed();
-
-        PopoverMenu::new(id.into())
-            .trigger(crate::render_split_button_chevron_trigger(
-                "changes-actions-split-button-right",
-                menu_open,
-            ))
-            .with_handle(self.changes_actions_menu_handle.clone())
-            .menu(move |window, cx| {
-                Some(git_panel_context_menu(
-                    has_tracked_changes,
-                    has_staged_tracked_changes,
-                    has_staged_changes,
-                    has_unstaged_changes,
-                    has_new_changes,
-                    has_untracked_files,
-                    has_stash_items,
-                    group_by,
-                    false,
-                    focus_handle.clone(),
-                    window,
-                    cx,
-                ))
-            })
-            .anchor(Anchor::TopRight)
-            .offset(gpui::Point {
-                x: px(0.),
-                y: px(2.),
-            })
-    }
-
-    fn render_git_changes_actions_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (text, action, stage, tooltip) = if self.primary_changes_action_stages() {
-            ("Stage All", StageAll.boxed_clone(), true, "git add --all")
-        } else {
-            ("Unstage All", UnstageAll.boxed_clone(), false, "git reset")
-        };
-
-        SplitButton::new(
-            ButtonLike::new_rounded_left("git-changes-actions-split-button-left")
-                .layer(ElevationIndex::ModalSurface)
-                .size(ButtonSize::Compact)
-                .child(Label::new(text).size(LabelSize::Small).mr_0p5())
-                .tooltip(Tooltip::for_action_title_in(
-                    tooltip,
-                    action.as_ref(),
-                    &self.list_focus_handle,
-                ))
-                .disabled(self.entry_count == 0)
-                .on_click({
-                    let git_panel = cx.weak_entity();
-                    move |_, _, cx| {
-                        git_panel
-                            .update(cx, |git_panel, cx| {
-                                git_panel.change_all_files_stage(stage, cx);
-                            })
-                            .ok();
-                    }
-                }),
-            self.render_git_changes_actions_menu("git-changes-actions-split-button-menu", cx)
-                .into_any_element(),
-        )
     }
 
     fn render_changes_header(
@@ -7431,14 +7349,7 @@ impl GitPanel {
                                 })),
                         ),
                 )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(self.render_view_options_menu("view_options_menu"))
-                        .when(!is_branch_mode, |this| {
-                            this.child(self.render_git_changes_actions_button(cx))
-                        }),
-                ),
+                .child(self.render_view_options_menu("view_options_menu")),
         )
     }
 
@@ -7839,46 +7750,14 @@ impl GitPanel {
                         }),
                 )
                 .child(
-                    h_flex()
-                        .gap_0p5()
-                        .when(commit.has_parent, |this| {
-                            let has_unstaged = self.has_unstaged_changes();
-                            this.child(
-                                IconButton::new("undo", IconName::Undo)
-                                    .icon_size(IconSize::Small)
-                                    .tooltip(move |_window, cx| {
-                                        Tooltip::with_meta(
-                                            "Uncommit",
-                                            Some(&git::Uncommit),
-                                            if has_unstaged {
-                                                "git reset HEAD^ --soft"
-                                            } else {
-                                                "git reset HEAD^"
-                                            },
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.uncommit(window, cx)
-                                        }),
-                                    ),
-                            )
+                    IconButton::new("git-graph-button", IconName::GitGraph)
+                        .icon_size(IconSize::Small)
+                        .tooltip(|_window, cx| {
+                            Tooltip::for_action("Open Git Graph", &crate::git_graph::Open, cx)
                         })
-                        .child(
-                            IconButton::new("git-graph-button", IconName::GitGraph)
-                                .icon_size(IconSize::Small)
-                                .tooltip(|_window, cx| {
-                                    Tooltip::for_action(
-                                        "Open Git Graph",
-                                        &crate::git_graph::Open,
-                                        cx,
-                                    )
-                                })
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(crate::git_graph::Open.boxed_clone(), cx)
-                                }),
-                        ),
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(crate::git_graph::Open.boxed_clone(), cx)
+                        }),
                 ),
         )
     }
@@ -10324,7 +10203,9 @@ impl Render for GitPanel {
                                         .track_focus(&self.list_focus_handle),
                                 )
                             })
-                            .children(self.render_footer(window, cx))
+                            .when(!self.commit_editor_layout.is_collapsed(), |this| {
+                                this.children(self.render_footer(window, cx))
+                            })
                             .when(self.amend_pending, |this| {
                                 this.child(self.render_pending_amend(cx))
                             })
@@ -13047,7 +12928,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_group_by_staging_primary_action_stages_partially_staged_files(
+    async fn test_group_by_staging_stage_all_includes_partially_staged_files(
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
@@ -13116,8 +12997,15 @@ mod tests {
             assert_eq!(panel.entry_count, 2);
             assert_eq!(panel.total_staged_count(), panel.entry_count);
             assert!(panel.has_unstaged_changes());
-            assert!(panel.primary_changes_action_stages());
         });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.stage_all(&StageAll, window, cx);
+        });
+        await_git_panel_entries(&panel, &mut cx).await;
+        assert_eq!(
+            worktree_and_index(&fs, "partial.rs").await,
+            ("partial content".into(), Some("partial content".into()))
+        );
     }
 
     #[gpui::test]
@@ -16129,8 +16017,10 @@ mod tests {
                 Some("Shift-X".into()),
                 "empty Changes must keep list_focus_handle in rendered dispatch tree"
             );
+            panel.focus_editor(&FocusEditor, window, cx);
             panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
             assert!(panel.commit_editor_layout.is_collapsed());
+            assert!(panel.list_focus_handle.is_focused(window));
             assert_eq!(panel.activation_focus_handle(cx), panel.list_focus_handle);
         });
         draw_panel_frames(cx);
@@ -16254,8 +16144,10 @@ mod tests {
         cx.run_until_parked();
         mount_git_panel(&workspace, &panel, cx);
         cx.simulate_accessibility_activation();
+        assert!(cx.debug_bounds("git-panel-remote-button").is_none());
         panel.update_in(cx, |panel, window, cx| {
-            panel.focus_changes_list(&FocusChanges, window, cx)
+            panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
+            panel.focus_changes_list(&FocusChanges, window, cx);
         });
         draw_panel_frames(cx);
         let captured_menu = Rc::new(std::cell::RefCell::new(None));
@@ -16579,6 +16471,10 @@ mod tests {
                 });
 
                 mount_git_panel(&workspace, &panel, &mut cx);
+                panel.update_in(&mut cx, |panel, window, cx| {
+                    panel.focus_editor(&FocusEditor, window, cx);
+                });
+                draw_panel_frames(&mut cx);
 
                 panel.update_in(&mut cx, |panel, window, cx| {
                     panel
@@ -16808,7 +16704,6 @@ mod tests {
             );
         });
 
-        // Exercise the header action menu PopoverMenu (both keyboard accelerator and click/confirm).
         fs.write(
             path!("/project/tracked").as_ref(),
             "modified v2\n".as_bytes(),
@@ -16822,31 +16717,16 @@ mod tests {
         });
         draw_panel_frames(cx);
 
-        let captured_menu = Rc::new(std::cell::RefCell::new(None));
-        let _menu_subscription = cx.update({
-            let captured_menu = captured_menu.clone();
-            move |_, cx| {
-                cx.observe_new::<ContextMenu>(move |_, _, cx| {
-                    *captured_menu.borrow_mut() = Some(cx.entity());
-                })
-            }
+        let menu = panel.update_in(cx, |panel, window, cx| {
+            panel.deploy_panel_context_menu(gpui::point(px(0.), px(0.)), None, false, window, cx);
+            panel
+                .context_menu
+                .as_ref()
+                .expect("changes menu")
+                .menu
+                .clone()
         });
-        let first_frame = capture_first_menu_frame(cx, |window, cx| {
-            panel.update(cx, |panel, cx| {
-                panel.changes_actions_menu_handle.show(window, cx);
-            });
-        });
-        assert_menu_shortcut(&first_frame, "Stage All", Some("Shift-F12"));
         draw_panel_frames(cx);
-
-        panel.update_in(cx, |panel, window, cx| {
-            assert!(panel.changes_actions_menu_handle.is_focused(window, cx));
-        });
-
-        let menu = captured_menu
-            .borrow()
-            .clone()
-            .expect("header menu should be created");
         assert_menu_keyboard_navigation(&panel, &menu, 0, 1, cx);
 
         cx.simulate_keystrokes("shift-f12");
@@ -16857,17 +16737,13 @@ mod tests {
         assert_eq!(
             worktree_and_index(&fs, "tracked").await,
             ("modified v2\n".into(), Some("modified v2\n".into())),
-            "the OS-qualified shortcut in the header actions menu should stage all changes"
+            "the OS-qualified shortcut in the changes menu should stage all changes"
         );
-        panel.update_in(cx, |panel, window, cx| {
-            assert!(!panel.changes_actions_menu_handle.is_deployed());
-            assert!(
-                panel.commit_editor.read(cx).is_focused(window),
-                "popover menu dismissal after keyboard accelerator should restore editor focus"
-            );
+        panel.update_in(cx, |panel, window, _| {
+            assert!(panel.context_menu.is_none());
+            assert!(panel.list_focus_handle.is_focused(window));
         });
 
-        // Confirming an item in the header menu (same handler as click) focuses `list_focus_handle`.
         fs.write(
             path!("/project/tracked").as_ref(),
             "modified v3\n".as_bytes(),
@@ -16881,7 +16757,7 @@ mod tests {
         });
         draw_panel_frames(cx);
         panel.update_in(cx, |panel, window, cx| {
-            panel.changes_actions_menu_handle.show(window, cx);
+            panel.deploy_panel_context_menu(gpui::point(px(0.), px(0.)), None, false, window, cx);
         });
         draw_panel_frames(cx);
         cx.dispatch_action(menu::SelectFirst);
@@ -16891,10 +16767,10 @@ mod tests {
         assert_eq!(
             worktree_and_index(&fs, "tracked").await,
             ("modified v3\n".into(), Some("modified v3\n".into())),
-            "confirming Stage All in the header actions menu should stage all changes"
+            "confirming Stage All in the changes menu should stage all changes"
         );
         panel.update_in(cx, |panel, window, _| {
-            assert!(!panel.changes_actions_menu_handle.is_deployed());
+            assert!(panel.context_menu.is_none());
             assert!(panel.list_focus_handle.is_focused(window));
         });
     }
@@ -17300,7 +17176,7 @@ mod tests {
         let panel = workspace.update_in(cx, GitPanel::new);
 
         panel.update_in(cx, |panel, window, cx| {
-            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Collapsed);
             assert!(matches!(
                 panel.commit_editor.read(cx).mode().clone(),
                 EditorMode::AutoHeight { .. }
@@ -17344,6 +17220,8 @@ mod tests {
         let panel = workspace.update_in(cx, GitPanel::new);
 
         panel.update_in(cx, |panel, window, cx| {
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Collapsed);
+            panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
             assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
 
             panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
@@ -17398,7 +17276,7 @@ mod tests {
         let panel = workspace.update_in(cx, GitPanel::new);
 
         panel.update_in(cx, |panel, window, cx| {
-            panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Collapsed);
             panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
             panel.focus_editor(&FocusEditor, window, cx);
         });
@@ -17439,7 +17317,7 @@ mod tests {
         // `git_panel::ToggleFocus` to focus on the panel itself.
         panel.update_in(&mut cx, |panel, _window, cx| {
             assert!(!panel.entries.is_empty());
-            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Collapsed);
             assert_eq!(panel.focus_handle(cx), panel.focus_handle.clone());
         });
 
