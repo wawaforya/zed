@@ -29,6 +29,13 @@ pub struct OpenRecentProject {
     pub index: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = welcome, no_json, no_register)]
+pub struct OpenRecentRemoteProject {
+    pub connection_options: remote::RemoteConnectionOptions,
+    pub paths: Vec<std::path::PathBuf>,
+}
+
 actions!(
     zed,
     [
@@ -73,6 +80,7 @@ struct SectionButton {
     action: Box<dyn Action>,
     tab_index: usize,
     focus_handle: FocusHandle,
+    secondary_label: Option<SharedString>,
 }
 
 impl SectionButton {
@@ -89,14 +97,35 @@ impl SectionButton {
             action: action.boxed_clone(),
             tab_index,
             focus_handle,
+            secondary_label: None,
         }
+    }
+
+    fn secondary_label(mut self, label: Option<impl Into<SharedString>>) -> Self {
+        self.secondary_label = label.map(Into::into);
+        self
     }
 }
 
 impl RenderOnce for SectionButton {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = format!("onb-button-{}-{}", self.label, self.tab_index);
-        let action_ref: &dyn Action = &*self.action;
+        let secondary_label = if let Some(label) = self.secondary_label {
+            div()
+                .min_w_0()
+                .max_w_48()
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted)
+                        .truncate(),
+                )
+                .into_any_element()
+        } else {
+            KeyBinding::for_action_in(self.action.as_ref(), &self.focus_handle, cx)
+                .size(rems_from_px(12_f32))
+                .into_any_element()
+        };
 
         ButtonLike::new(id)
             .tab_index(self.tab_index as isize)
@@ -111,6 +140,7 @@ impl RenderOnce for SectionButton {
                     .child(
                         h_flex()
                             .min_w_0()
+                            .flex_1()
                             .gap_2()
                             .child(
                                 Icon::new(self.icon)
@@ -119,10 +149,7 @@ impl RenderOnce for SectionButton {
                             )
                             .child(Label::new(self.label).truncate()),
                     )
-                    .child(
-                        KeyBinding::for_action_in(action_ref, &self.focus_handle, cx)
-                            .size(rems_from_px(12_f32)),
-                    ),
+                    .child(secondary_label),
             )
             .on_click(move |_, window, cx| {
                 self.focus_handle.dispatch_action(&*self.action, window, cx)
@@ -304,27 +331,36 @@ impl WelcomePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(recent_workspaces) = &self.recent_workspaces {
-            if let Some(workspace) = recent_workspaces.get(action.index) {
-                let is_local = matches!(workspace.location, SerializedWorkspaceLocation::Local);
-
-                if is_local {
-                    let paths = workspace.paths.paths().to_vec();
-                    let open_mode = match WorkspaceSettings::get_global(cx).default_open_behavior {
-                        DefaultOpenBehavior::ExistingWindow => OpenMode::Activate,
-                        DefaultOpenBehavior::NewWindow => OpenMode::NewWindow,
-                    };
-                    self.workspace
-                        .update(cx, |workspace, cx| {
-                            workspace
-                                .open_workspace_for_paths(open_mode, paths, window, cx)
-                                .detach_and_log_err(cx);
-                        })
-                        .log_err();
-                } else {
-                    use zed_actions::OpenRecent;
-                    window.dispatch_action(OpenRecent::default().boxed_clone(), cx);
-                }
+        let Some(workspace) = self
+            .recent_workspaces
+            .as_ref()
+            .and_then(|workspaces| workspaces.get(action.index))
+        else {
+            return;
+        };
+        let paths = workspace.paths.paths().to_vec();
+        match &workspace.location {
+            SerializedWorkspaceLocation::Local => {
+                let open_mode = match WorkspaceSettings::get_global(cx).default_open_behavior {
+                    DefaultOpenBehavior::ExistingWindow => OpenMode::Activate,
+                    DefaultOpenBehavior::NewWindow => OpenMode::NewWindow,
+                };
+                self.workspace
+                    .update(cx, |workspace, cx| {
+                        workspace
+                            .open_workspace_for_paths(open_mode, paths, window, cx)
+                            .detach_and_log_err(cx);
+                    })
+                    .log_err();
+            }
+            SerializedWorkspaceLocation::Remote(connection_options) => {
+                window.dispatch_action(
+                    Box::new(OpenRecentRemoteProject {
+                        connection_options: connection_options.clone(),
+                        paths,
+                    }),
+                    cx,
+                );
             }
         }
     }
@@ -394,7 +430,8 @@ impl WelcomePage {
         tab_index: usize,
         location: &SerializedWorkspaceLocation,
         paths: &PathList,
-    ) -> impl IntoElement {
+        ssh_connections: &[settings::SshConnection],
+    ) -> SectionButton {
         let name = project_name(paths);
 
         let (icon, title) = match location {
@@ -411,6 +448,7 @@ impl WelcomePage {
             tab_index,
             self.focus_handle.clone(),
         )
+        .secondary_label(remote_project_name(location, ssh_connections))
     }
 }
 
@@ -421,13 +459,20 @@ impl Render for WelcomePage {
         let mut next_tab_index = first_section_entries + second_section.entries.len();
 
         let ai_enabled = AgentSettings::get_global(cx).enabled(cx);
+        let ssh_connections = cx
+            .global::<settings::SettingsStore>()
+            .merged_settings()
+            .remote
+            .ssh_connections
+            .as_deref()
+            .unwrap_or_default();
 
         let recent_projects = self
             .recent_workspaces
             .as_ref()
             .into_iter()
             .flatten()
-            .take(5)
+            .take(20)
             .enumerate()
             .map(|(index, workspace)| {
                 self.render_recent_project(
@@ -435,6 +480,7 @@ impl Render for WelcomePage {
                     first_section_entries + index,
                     &workspace.location,
                     &workspace.identity_paths,
+                    ssh_connections,
                 )
             })
             .collect::<Vec<_>>();
@@ -667,6 +713,29 @@ fn project_name(paths: &PathList) -> String {
     } else {
         joined
     }
+}
+
+fn remote_project_name(
+    location: &SerializedWorkspaceLocation,
+    ssh_connections: &[settings::SshConnection],
+) -> Option<String> {
+    let SerializedWorkspaceLocation::Remote(connection_options) = location else {
+        return None;
+    };
+    let mut connection_options = connection_options.clone();
+
+    if let remote::RemoteConnectionOptions::Ssh(options) = &mut connection_options {
+        let host = options.host.to_string();
+        if let Some(connection) = ssh_connections.iter().find(|connection| {
+            connection.host == host
+                && connection.username == options.username
+                && connection.port == options.port
+        }) {
+            options.nickname = connection.nickname.clone();
+        }
+    }
+
+    Some(connection_options.display_name())
 }
 
 #[cfg(test)]

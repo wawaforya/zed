@@ -7299,7 +7299,7 @@ See the [debugger page](../debugger.md) for more information about debugging sup
     "diff_stats": true,
     "commit_title_max_length": 0,
     "entry_primary_click_action": "project_diff",
-    "commit_editor": "expanded"
+    "commit_editor": "collapsed"
   }
 }
 ```

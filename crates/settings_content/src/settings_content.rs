@@ -999,7 +999,7 @@ pub struct GitPanelSettingsContent {
 
     /// Whether the commit message editor is shown in the Git panel by default.
     ///
-    /// Default: expanded
+    /// Default: collapsed
     pub commit_editor: Option<GitPanelCommitEditor>,
 }
 
@@ -1029,9 +1029,9 @@ pub struct GitGraphSettingsContent {
 #[serde(rename_all = "snake_case")]
 pub enum GitPanelCommitEditor {
     /// Show the commit message editor.
-    #[default]
     Expanded,
-    /// Hide the commit message editor, leaving only the commit button row.
+    /// Hide the commit message editor and its controls.
+    #[default]
     Collapsed,
 }
 

@@ -1177,8 +1177,8 @@
     // Whether the commit message editor is shown in the git panel by default.
     //
     // Choices: expanded, collapsed
-    // Default: expanded
-    "commit_editor": "expanded",
+    // Default: collapsed
+    "commit_editor": "collapsed",
   },
   "agent": {
     // Whether the inline assistant should use streaming tools, when available
