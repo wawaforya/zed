@@ -567,6 +567,10 @@ impl Editor {
         self.do_copy(false, cx);
     }
 
+    pub(super) fn copy_all(&mut self, _: &CopyAll, _: &mut Window, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.text(cx)));
+    }
+
     pub(super) fn diff_clipboard_with_selection(
         &mut self,
         _: &DiffClipboardWithSelection,

@@ -423,6 +423,38 @@ actions!(
 );
 
 actions!(
+    json,
+    [
+        /// Formats the current JSON document for readability.
+        Prettify,
+        /// Removes insignificant whitespace from the current JSON document.
+        Minify,
+        /// Converts each selected range into a JSON string literal.
+        StringifySelection,
+        /// Replaces each selected JSON string literal with its decoded contents.
+        ParseSelection,
+    ]
+);
+
+pub mod guid {
+    use gpui::actions;
+
+    actions!(
+        guid,
+        [
+            /// Inserts a random GUID at each cursor.
+            InsertV4,
+            /// Copies a random GUID to the clipboard.
+            CopyV4,
+            /// Inserts a sequential GUID at each cursor.
+            InsertSequential,
+            /// Copies a sequential GUID to the clipboard.
+            CopySequential,
+        ]
+    );
+}
+
+actions!(
     editor,
     [
         /// Accepts the full edit prediction.
@@ -495,6 +527,8 @@ actions!(
         ConvertFromBase64,
         /// Copies selected text to the clipboard.
         Copy,
+        /// Copies the entire document to the clipboard without changing the selection.
+        CopyAll,
         /// Copies selected text to the clipboard with leading/trailing whitespace trimmed.
         CopyAndTrim,
         /// Copies the current file location to the clipboard.
@@ -599,6 +633,8 @@ actions!(
         /// edits outside the selected ranges are discarded. External command formatters do not
         /// support range formatting and are skipped.
         FormatSelections,
+        /// Removes trailing spaces and tabs from every line in the current document.
+        TrimTrailingWhitespace,
         /// Goes to declaration in a split pane.
         GoToDeclarationSplit,
         /// Goes to definition in a split pane.

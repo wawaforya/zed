@@ -9141,6 +9141,87 @@ async fn test_convert_to_sentence_case(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_guid_commands(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state("ˇ|«replaceˇ»");
+    cx.dispatch_action(guid::InsertV4);
+    let text = cx.buffer_text();
+    let (first, second) = text.split_once('|').expect("two GUIDs");
+    assert_ne!(first, second);
+    for value in [first, second] {
+        let guid = uuid::Uuid::parse_str(value).expect("inserted GUID");
+        assert_eq!(guid.get_version_num(), 4);
+    }
+
+    cx.set_state("ˇ");
+    cx.dispatch_action(guid::InsertSequential);
+    let inserted = cx.buffer_text();
+    assert!(uuid::Uuid::parse_str(&inserted).is_ok());
+    cx.dispatch_action(guid::CopyV4);
+    let copied_guid = |cx: &mut EditorTestContext| {
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("clipboard text");
+        uuid::Uuid::parse_str(&text).expect("copied GUID")
+    };
+    let random = copied_guid(&mut cx);
+    assert_eq!(random.get_version_num(), 4);
+    cx.dispatch_action(guid::CopySequential);
+    assert_ne!(copied_guid(&mut cx), random);
+    assert_eq!(cx.buffer_text(), inserted);
+}
+
+#[gpui::test]
+async fn test_json_document_actions(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state(r#"ˇ{ "text": "a b" }"#);
+    refresh_editor_actions(&mut cx);
+    assert!(!cx.update(|window, cx| window.is_action_available(&Minify, cx)));
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(language::json_lang()), cx));
+    refresh_editor_actions(&mut cx);
+    assert!(cx.update(|window, cx| window.is_action_available(&Prettify, cx)));
+    cx.dispatch_action(Minify);
+    cx.assert_editor_state(r#"ˇ{"text":"a b"}"#);
+}
+
+#[gpui::test]
+async fn test_json_selection_commands(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let original = "«a\nbˇ» | «\"中文\"ˇ»";
+    cx.set_state(original);
+    refresh_editor_actions(&mut cx);
+    cx.dispatch_action(StringifySelection);
+    cx.assert_editor_state(r#"«"a\nb"ˇ» | «"\"中文\""ˇ»"#);
+    cx.dispatch_action(ParseSelection);
+    cx.assert_editor_state(original);
+
+    let invalid = r#"«"valid"ˇ» | «invalidˇ»"#;
+    cx.set_state(invalid);
+    let result = cx.update_editor(|editor, window, cx| {
+        editor.parse_json_selections(&ParseSelection, window, cx)
+    });
+    assert!(result.is_err());
+    cx.assert_editor_state(invalid);
+}
+
+#[gpui::test]
+async fn test_trim_trailing_whitespace_command(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let original = "ˇ  first \t\n\t\nsecond  ";
+    cx.set_state(original);
+    cx.dispatch_action(TrimTrailingWhitespace);
+    cx.run_until_parked();
+    cx.assert_editor_state("ˇ  first\n\nsecond");
+    cx.dispatch_action(Undo);
+    cx.assert_editor_state(original);
+}
+
+#[gpui::test]
 async fn test_convert_to_base64(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
@@ -11638,6 +11719,30 @@ async fn test_copy_and_paste_non_empty_selection_followed_by_empty_selection(
         bar
         barˇ
     "});
+}
+
+#[gpui::test]
+async fn test_copy_all_preserves_selections(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let original = "  «你好ˇ»\t\n\nlastˇ line  ";
+    cx.set_state(original);
+    cx.dispatch_action(CopyAll);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("  你好\t\n\nlast line  ".to_string())
+    );
+    cx.assert_editor_state(original);
+
+    cx.set_state("first\nˇsecond\n");
+    cx.update_editor(|editor, _, _| editor.set_read_only(true));
+    refresh_editor_actions(&mut cx);
+    cx.dispatch_action(CopyAll);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("first\nsecond\n".to_string())
+    );
+    cx.assert_editor_state("first\nˇsecond\n");
 }
 
 #[gpui::test]
