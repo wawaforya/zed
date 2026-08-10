@@ -396,6 +396,15 @@ mod tests {
     use std::sync::Arc;
     use util::rel_path::rel_path;
 
+    #[test]
+    fn prettier_parsers_are_available_without_grammars() {
+        for (name, parser) in [("json", "json"), ("javascript", "babel")] {
+            let config = grammars::load_config_for_feature(name, false);
+            assert_eq!(config.prettier_parser_name.as_deref(), Some(parser));
+            assert!(config.grammar.is_none());
+        }
+    }
+
     #[gpui::test]
     fn test_env_files_are_not_shell_scripts(cx: &mut App) {
         let settings_store = SettingsStore::test(cx);
