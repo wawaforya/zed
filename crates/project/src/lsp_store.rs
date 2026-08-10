@@ -13240,20 +13240,30 @@ impl LspStore {
                     .collect(),
             };
 
+            let mut request = proto::FormatBuffers {
+                project_id,
+                trigger: trigger as i32,
+                buffer_ids: Vec::with_capacity(buffers.len()),
+                buffer_ranges,
+                buffer_languages: Default::default(),
+            };
+            for buffer in buffers {
+                let buffer = buffer.read(cx);
+                let id = buffer.remote_id().to_proto();
+                request.buffer_ids.push(id);
+                if buffer.file().is_none()
+                    && let Some(language) = buffer.language()
+                {
+                    request.buffer_languages.insert(id, language.name().into());
+                }
+            }
+
             let buffer_store = self.buffer_store();
             cx.spawn(async move |lsp_store, cx| {
                 zlog::trace!(logger => "Sending remote format request");
                 let request_timer = zlog::time!(logger => "remote format request");
                 let result = client
-                    .request(proto::FormatBuffers {
-                        project_id,
-                        trigger: trigger as i32,
-                        buffer_ids: buffers
-                            .iter()
-                            .map(|buffer| buffer.read_with(cx, |buffer, _| buffer.remote_id().to_proto()))
-                            .collect(),
-                        buffer_ranges,
-                    })
+                    .request(request)
                     .await
                     .and_then(|result| result.transaction.context("missing transaction"));
                 request_timer.end();
@@ -13288,13 +13298,43 @@ impl LspStore {
         mut cx: AsyncApp,
     ) -> Result<proto::FormatBuffersResponse> {
         let sender_id = envelope.original_sender_id().unwrap_or_default();
-        let format = this.update(&mut cx, |this, cx| {
+        let needs_language = |buffer: &Buffer, name: &str| {
+            buffer.file().is_none()
+                && buffer
+                    .language()
+                    .is_none_or(|language| language.name() != name)
+        };
+        let (buffers, pending_languages) = this.read_with(&cx, |this, cx| {
+            let store = this.buffer_store.read(cx);
             let mut buffers = HashSet::default();
-            for buffer_id in &envelope.payload.buffer_ids {
-                let buffer_id = BufferId::new(*buffer_id)?;
-                buffers.insert(this.buffer_store.read(cx).get_existing(buffer_id)?);
+            let mut pending_languages = Vec::new();
+            for id in &envelope.payload.buffer_ids {
+                let buffer = store.get_existing(BufferId::new(*id)?)?;
+                if let Some(name) = envelope.payload.buffer_languages.get(id)
+                    && needs_language(buffer.read(cx), name)
+                {
+                    pending_languages.push((
+                        buffer.clone(),
+                        name,
+                        this.languages.language_for_name(name),
+                    ));
+                }
+                buffers.insert(buffer);
             }
+            anyhow::Ok((buffers, pending_languages))
+        })?;
 
+        let mut language_changes = Vec::new();
+        for (buffer, name, load) in pending_languages {
+            match load.await {
+                Ok(language) => language_changes.push((buffer, language)),
+                Err(error) => log::warn!(
+                    "Cannot load {name:?} for remote formatting; keeping the current language: {error:#}"
+                ),
+            }
+        }
+
+        let format = this.update(&mut cx, |this, cx| {
             let target = if envelope.payload.buffer_ranges.is_empty() {
                 LspFormatTarget::Buffers
             } else {
@@ -13313,6 +13353,12 @@ impl LspStore {
                 LspFormatTarget::Ranges(ranges_map)
             };
 
+            for (buffer, language) in language_changes {
+                // The buffer may have been saved while the language was loading.
+                if needs_language(buffer.read(cx), language.name().as_ref()) {
+                    this.set_language_for_buffer(&buffer, language, cx);
+                }
+            }
             let trigger = FormatTrigger::from_proto(envelope.payload.trigger);
             anyhow::Ok(this.format(buffers, target, false, trigger, cx))
         })?;
