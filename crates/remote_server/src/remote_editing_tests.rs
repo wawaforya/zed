@@ -53,8 +53,9 @@ use project::{
     agent_server_store::AgentServerCommand,
     buffer_store::BufferStoreEvent,
     image_store,
-    lsp_store::log_store::{
-        GlobalLogStore, LanguageServerKind, LanguageServerLogKey, LogKind, LogStore,
+    lsp_store::{
+        FormatTrigger, LspFormatTarget, LspStoreEvent,
+        log_store::{GlobalLogStore, LanguageServerKind, LanguageServerLogKey, LogKind, LogStore},
     },
     search::{SearchQuery, SearchResult},
     worktree_store::WorktreeStoreEvent,
@@ -1210,6 +1211,173 @@ async fn test_remote_project_search_reports_open_excluded_file_once(
         cx.clone(),
     )
     .await;
+}
+
+#[gpui::test]
+async fn test_remote_format_untitled_buffer_uses_selected_language(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let buffer = project
+        .update(cx, |project, cx| project.create_buffer(None, true, cx))
+        .await
+        .expect("create untitled buffer");
+    let id = buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "{}\n")], None, cx);
+        buffer.remote_id()
+    });
+    project.update(cx, |project, cx| {
+        project.set_language_for_buffer(&buffer, language::json_lang(), cx);
+    });
+    cx.run_until_parked();
+
+    let detected = Rc::new(RefCell::new(Vec::new()));
+    let _subscription = server_cx.update(|cx| {
+        let detected = detected.clone();
+        let store = headless.read(cx).lsp_store.clone();
+        cx.subscribe(&store, move |_, event, cx| {
+            if let LspStoreEvent::LanguageDetected {
+                buffer,
+                new_language: Some(language),
+            } = event
+                && buffer.read(cx).remote_id() == id
+            {
+                detected.borrow_mut().push(language.name());
+            }
+        })
+    });
+    let format = |target, cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.format(
+                [buffer.clone()].into_iter().collect(),
+                target,
+                true,
+                FormatTrigger::Manual,
+                cx,
+            )
+        })
+    };
+    format(LspFormatTarget::Buffers, cx)
+        .await
+        .expect("format JSON");
+    buffer.read_with(cx, |buffer, _| {
+        assert!(buffer.file().is_none());
+        assert_eq!(
+            buffer.text(),
+            format!("{{}}\n{}\njson", project::TEST_PRETTIER_FORMAT_SUFFIX)
+        );
+    });
+    format(LspFormatTarget::Buffers, cx)
+        .await
+        .expect("format JSON again");
+    assert_eq!(detected.borrow().as_slice(), &["JSON"]);
+
+    project.update(cx, |project, cx| {
+        project.set_language_for_buffer(&buffer, language::markdown_lang(), cx);
+    });
+    // Include the newline so the test formatter's insertion is inside the selection.
+    let range = buffer.read_with(cx, |buffer, _| {
+        buffer.anchor_before(0)..buffer.anchor_after(4)
+    });
+    format(LspFormatTarget::Ranges([(id, vec![range])].into()), cx)
+        .await
+        .expect("format selection after changing language");
+    assert_eq!(detected.borrow().as_slice(), &["JSON", "Markdown"]);
+    buffer.read_with(cx, |buffer, _| {
+        let text = buffer.text();
+        assert!(
+            text.starts_with(&format!(
+                "{{}}{}\nmarkdown",
+                project::TEST_PRETTIER_RANGE_FORMAT_SUFFIX
+            )),
+            "{text:?}"
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_remote_format_preserves_file_languages_and_handles_missing_languages(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/project"), json!({"file.txt": "text\n"}))
+        .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .expect("open worktree");
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let file = project
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("file.txt")), cx)
+        })
+        .await
+        .expect("open text file");
+    let unknown = project
+        .update(cx, |project, cx| project.create_buffer(None, true, cx))
+        .await
+        .expect("create buffer for client-only language");
+    let json = project
+        .update(cx, |project, cx| {
+            project.create_buffer(Some(language::json_lang()), true, cx)
+        })
+        .await
+        .expect("create JSON buffer");
+    json.update(cx, |buffer, cx| buffer.edit([(0..0, "[]\n")], None, cx));
+    project.update(cx, |project, cx| {
+        project.set_language_for_buffer(&file, language::json_lang(), cx);
+        let config = LanguageConfig {
+            name: "ClientOnly".into(),
+            ..Default::default()
+        };
+        project.set_language_for_buffer(
+            &unknown,
+            Arc::new(language::Language::new(config, None)),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let ids = [&file, &unknown].map(|buffer| buffer.read_with(cx, |buffer, _| buffer.remote_id()));
+    let server_languages = |cx: &mut TestAppContext| {
+        headless.read_with(cx, |headless, cx| {
+            ids.map(|id| {
+                let buffer = headless
+                    .buffer_store
+                    .read(cx)
+                    .get_existing(id)
+                    .expect("server buffer");
+                buffer.read(cx).language().map(|language| language.name())
+            })
+        })
+    };
+    let before = server_languages(server_cx);
+    project
+        .update(cx, |project, cx| {
+            project.format(
+                [file.clone(), unknown.clone(), json.clone()]
+                    .into_iter()
+                    .collect(),
+                LspFormatTarget::Buffers,
+                true,
+                FormatTrigger::Manual,
+                cx,
+            )
+        })
+        .await
+        .expect("format remaining buffers even when a language is unavailable");
+    assert_eq!(server_languages(server_cx), before);
+    json.read_with(cx, |buffer, _| {
+        assert_eq!(
+            buffer.text(),
+            format!("[]\n{}\njson", project::TEST_PRETTIER_FORMAT_SUFFIX)
+        );
+    });
 }
 
 #[gpui::test]
