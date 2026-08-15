@@ -61,6 +61,7 @@ impl SoloDiffView {
         repository: Entity<Repository>,
         diff_base: DiffBase,
         workspace: WeakEntity<Workspace>,
+        allow_preview: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
@@ -76,6 +77,11 @@ impl SoloDiffView {
                     .matches(&repository, &entry.repo_path, &diff_base, cx)
             });
         if let Some(existing) = existing {
+            if !allow_preview && let Some(pane) = workspace_entity.read(cx).pane_for(&existing) {
+                pane.update(cx, |pane, _| {
+                    pane.unpreview_item_if_preview(existing.entity_id());
+                });
+            }
             workspace_entity.update(cx, |workspace, cx| {
                 workspace.activate_item(&existing, true, true, window, cx);
             });
@@ -94,6 +100,7 @@ impl SoloDiffView {
         };
 
         let project = workspace_entity.read(cx).project().clone();
+        let pane = workspace_entity.read(cx).active_pane().clone();
         let repo_path = entry.repo_path;
         window.spawn(cx, async move |cx| {
             let buffer = project
@@ -118,6 +125,23 @@ impl SoloDiffView {
                         cx,
                     )
                 });
+
+                pane.update(cx, |pane, cx| {
+                    let destination_index = if allow_preview {
+                        pane.replace_preview_item_id(view.entity_id(), window, cx)
+                    } else {
+                        None
+                    };
+                    pane.add_item(
+                        Box::new(view.clone()),
+                        false,
+                        true,
+                        destination_index,
+                        window,
+                        cx,
+                    );
+                });
+                return view;
 
                 workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
                 view
@@ -375,8 +399,10 @@ impl SoloDiffView {
         };
         let repository = solo_diff.repository.clone();
         let workspace = solo_diff.workspace.clone();
-        Self::open_or_focus(entry, repository, diff_base, workspace.clone(), window, cx)
-            .detach_and_notify_err(workspace, window, cx);
+        Self::open_or_focus(
+            entry, repository, diff_base, workspace.clone(), false, window, cx,
+        )
+        .detach_and_notify_err(workspace, window, cx);
     }
 
     /// Returns the project path of the buffer's file, if it has one. Unlike
@@ -516,6 +542,17 @@ impl Item for SoloDiffView {
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
         Some(Icon::new(IconName::Diff).color(Color::Muted))
+    }
+
+    fn tab_content(&self, params: workspace::item::TabContentParams, _window: &Window, cx: &App) -> AnyElement {
+        Label::new(self.tab_content_text(params.detail.unwrap_or_default(), cx))
+            .color(if params.selected {
+                Color::Default
+            } else {
+                Color::Muted
+            })
+            .when(params.preview, |label| label.italic())
+            .into_any_element()
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
@@ -1003,6 +1040,7 @@ mod tests {
                     repository.clone(),
                     DiffBase::Index,
                     workspace_handle.clone(),
+                    false,
                     window,
                     cx,
                 )
@@ -1039,6 +1077,7 @@ mod tests {
                     repository,
                     DiffBase::Staged,
                     workspace_handle,
+                    false,
                     window,
                     cx,
                 )
