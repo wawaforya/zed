@@ -320,6 +320,7 @@ pub fn init(cx: &mut App) {
             div.when_some(
                 file_diff_entry(workspace, cx),
                 |div, (entry, repository, diff_base)| {
+                    let allow_preview = workspace.active_item_as::<DiffBufferList>(cx).is_none();
                     let workspace = workspace.weak_handle();
                     div.on_action(move |_: &git::OpenFileDiff, window, cx| {
                         open_file_diff(
@@ -327,6 +328,7 @@ pub fn init(cx: &mut App) {
                             repository.clone(),
                             diff_base.clone(),
                             workspace.clone(),
+                            allow_preview,
                             window,
                             cx,
                         );
@@ -360,12 +362,15 @@ fn open_file_diff(
     repository: Entity<Repository>,
     diff_base: DiffBase,
     workspace: WeakEntity<Workspace>,
+    allow_preview: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
-        SoloDiffView::open_or_focus(entry, repository, diff_base, workspace.clone(), false, window, cx)
-            .detach_and_notify_err(workspace, window, cx);
+        SoloDiffView::open_or_focus(
+            entry, repository, diff_base, workspace.clone(), allow_preview, window, cx,
+        )
+        .detach_and_notify_err(workspace, window, cx);
     });
 }
 
