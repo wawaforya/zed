@@ -3046,6 +3046,15 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_solo_diff_with_preview(false, window, cx);
+    }
+
+    fn open_solo_diff_with_preview(
+        &mut self,
+        allow_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // A file diff shows uncommitted changes, so branch rows open the
         // branch diff instead.
         if self.is_branch_mode() {
@@ -3056,12 +3065,15 @@ impl GitPanel {
             return;
         };
 
-        for (entry, section) in self.effective_file_rows() {
+        let rows = self.effective_file_rows();
+        let allow_preview = allow_preview && rows.len() == 1;
+        for (entry, section) in rows {
             SoloDiffView::open_or_focus(
                 entry,
                 repository.clone(),
                 Self::diff_base_for_section(section),
                 self.workspace.clone(),
+                allow_preview,
                 window,
                 cx,
             )
@@ -3095,6 +3107,15 @@ impl GitPanel {
     }
 
     fn view_file(&mut self, _: &ViewFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.view_file_with_preview(false, window, cx);
+    }
+
+    fn view_file_with_preview(
+        &mut self,
+        allow_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(repository) = self.active_repository.as_ref() else {
             return;
         };
@@ -3107,12 +3128,21 @@ impl GitPanel {
                     .repo_path_to_project_path(&entry.repo_path, cx)
             })
             .collect::<Vec<_>>();
+        let allow_preview = allow_preview && project_paths.len() == 1;
 
         for project_path in project_paths {
             self.workspace
                 .update(cx, |workspace, cx| {
                     workspace
-                        .open_path_preview(project_path, None, false, false, true, window, cx)
+                        .open_path_preview(
+                            project_path,
+                            None,
+                            false,
+                            allow_preview,
+                            true,
+                            window,
+                            cx,
+                        )
                         .detach_and_notify_err(self.workspace.clone(), window, cx);
                 })
                 .log_err();
@@ -3197,30 +3227,26 @@ impl GitPanel {
 
     fn open_selected_entry_on_click(
         &mut self,
-        secondary: bool,
+        alt: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entry_primary_click_action =
-            GitPanelSettings::get_global(cx).entry_primary_click_action;
-        let action = match (entry_primary_click_action, secondary) {
-            (GitPanelClickBehavior::ProjectDiff, false) => GitPanelClickBehavior::ProjectDiff,
-            (GitPanelClickBehavior::ProjectDiff, true) => GitPanelClickBehavior::FileDiff,
-            (GitPanelClickBehavior::FileDiff, false) => GitPanelClickBehavior::FileDiff,
-            (GitPanelClickBehavior::FileDiff, true) => GitPanelClickBehavior::ProjectDiff,
-            (GitPanelClickBehavior::ViewFile, false) => GitPanelClickBehavior::ViewFile,
-            (GitPanelClickBehavior::ViewFile, true) => GitPanelClickBehavior::ProjectDiff,
+        let action = if alt {
+            GitPanelClickBehavior::ViewFile
+        } else {
+            GitPanelSettings::get_global(cx).entry_primary_click_action
         };
+        let allow_preview = workspace::PreviewTabsSettings::get_global(cx).enabled;
         match action {
             GitPanelClickBehavior::ProjectDiff => {
                 self.open_diff(&Default::default(), window, cx);
                 self.list_focus_handle.focus(window, cx);
             }
             GitPanelClickBehavior::FileDiff => {
-                self.open_solo_diff(&Default::default(), window, cx);
+                self.open_solo_diff_with_preview(allow_preview, window, cx);
             }
             GitPanelClickBehavior::ViewFile => {
-                self.view_file(&Default::default(), window, cx);
+                self.view_file_with_preview(allow_preview, window, cx);
             }
         }
     }
@@ -9019,6 +9045,41 @@ impl GitPanel {
         repo.update(cx, |repo, cx| repo.show_commit(sha, cx))
     }
 
+    fn reveal_in_project_panel_entry(
+        &self,
+        target_kind: SelectionTargetKind,
+        cx: &App,
+    ) -> Option<ContextMenuEntry> {
+        if target_kind != SelectionTargetKind::File {
+            return None;
+        }
+        let entry = self.get_selected_entry()?.status_entry()?;
+        let path = self
+            .active_repository
+            .as_ref()?
+            .read(cx)
+            .repo_path_to_project_path(&entry.repo_path, cx)?;
+        let file_id = move |project: &Project, cx: &App| {
+            let worktree = project.worktree_for_id(path.worktree_id, cx)?;
+            let worktree = worktree.read(cx);
+            let file = worktree.entry_for_path(&path.path)?;
+            (worktree.is_visible() && file.is_file()).then_some(file.id)
+        };
+        let project = self.project.clone();
+        let entry_id = file_id(project.read(cx), cx)?;
+        Some(
+            ContextMenuEntry::new("Reveal In Project Panel")
+                .action(Box::new(workspace::RevealInProjectPanel::default()))
+                .handler(move |_, cx| {
+                    project.update(cx, |project, cx| {
+                        if file_id(project, cx) == Some(entry_id) {
+                            cx.emit(project::Event::RevealInProjectPanel(entry_id));
+                        }
+                    });
+                }),
+        )
+    }
+
     fn build_context_menu(
         &self,
         will_unstage: bool,
@@ -9104,6 +9165,7 @@ impl GitPanel {
                         .action(titles.open_diff, menu::Confirm.boxed_clone())
                         .action(titles.open_file_diff, menu::SecondaryConfirm.boxed_clone())
                         .action(titles.view_file, ViewFile.boxed_clone())
+                        .extend(self.reveal_in_project_panel_entry(target_kind, cx))
                 })
                 .when(is_file_or_bulk && has_tracked, |context_menu| {
                     context_menu
@@ -9418,6 +9480,12 @@ impl GitPanel {
 
         h_flex()
             .id(id)
+            .debug_selector(|| {
+                format!(
+                    "git-panel-entry-{}",
+                    entry.repo_path.as_std_path().display()
+                )
+            })
             .h(self.list_item_height())
             .w_full()
             .pl_2p5()
@@ -9553,7 +9621,7 @@ impl GitPanel {
                         this.toggle_mark(ix, cx);
                     } else {
                         this.clear_marks_and_select(ix, cx);
-                        this.open_selected_entry_on_click(event.click_count() > 1, window, cx);
+                        this.open_selected_entry_on_click(event.modifiers().alt, window, cx);
                     }
                 })
             })
@@ -11305,6 +11373,213 @@ mod tests {
             })
             .expect("fake repository should exist");
         assert_eq!(commit_count, 0);
+    }
+
+    #[gpui::test]
+    async fn test_git_panel_reveal_in_project_panel(cx: &mut TestAppContext) {
+        let (test, mut cx) = setup_branch_mode_test(cx, Some("refs/remotes/origin/main")).await;
+        let cx = &mut cx;
+        mount_git_panel(&test.workspace, &test.panel, cx);
+        let mut events = cx.events::<project::Event, Project>(&test.project);
+        let mut reveal = |row, path: &str, cx: &mut VisualTestContext| {
+            let position = cx.debug_bounds(row).expect("file row").center();
+            cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::none());
+            cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
+            draw_panel_frames(cx);
+            let reveal = cx
+                .debug_bounds("MENU_ITEM-Reveal In Project Panel")
+                .expect("reveal menu item");
+            cx.simulate_click(reveal.center(), Modifiers::none());
+            draw_panel_frames(cx);
+
+            let mut revealed =
+                std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| match event {
+                    project::Event::RevealInProjectPanel(id) => Some(id),
+                    _ => None,
+                });
+            let entry_id = revealed.next().expect("reveal event");
+            assert!(revealed.next().is_none());
+            test.project.read_with(cx, |project, cx| {
+                let entry = project.path_for_entry(entry_id, cx).expect("project path");
+                assert_eq!(entry.path.as_ref(), rel_path(path));
+            });
+            test.workspace.read_with(cx, |workspace, cx| {
+                assert_eq!(workspace.panes().len(), 1);
+                assert_eq!(workspace.active_pane().read(cx).items_len(), 0);
+            });
+        };
+        reveal("git-panel-entry-b.txt", "b.txt", cx);
+        test.panel
+            .update_in(cx, |panel, window, cx| panel.enter_branch_mode(window, cx));
+        settle_branch_mode(cx);
+        draw_panel_frames(cx);
+        reveal("git-panel-entry-a.txt", "a.txt", cx);
+    }
+
+    #[gpui::test]
+    async fn test_git_panel_reveal_in_project_panel_requires_one_existing_file(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let tracked = [("gone.txt", "deleted")];
+        let (_, panel, mut cx) = setup_git_panel_with_index_contents(
+            cx,
+            &tracked,
+            &tracked,
+            json!({".git": {}, "a.txt": "a", "b.txt": "b"}),
+        )
+        .await;
+        let workspace = panel.read_with(&cx, |panel, _| {
+            panel.workspace.upgrade().expect("workspace")
+        });
+        mount_git_panel(&workspace, &panel, &mut cx);
+        let open_menu = |path, cx: &mut VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                let index = panel.entry_by_path(&repo_path(path)).expect("file row");
+                panel.deploy_entry_context_menu(gpui::point(px(0.), px(0.)), index, window, cx);
+            });
+            draw_panel_frames(cx);
+            assert!(
+                cx.debug_bounds("MENU_ITEM-Reveal In Project Panel")
+                    .is_none()
+            );
+        };
+        open_menu("gone.txt", &mut cx);
+        assert!(cx.debug_bounds("MENU_ITEM-View File").is_some());
+        cx.dispatch_action(menu::Cancel);
+        panel.update(&mut cx, |panel, _| {
+            mark_file(panel, "a.txt");
+            mark_file(panel, "b.txt");
+        });
+        open_menu("b.txt", &mut cx);
+        assert!(cx.debug_bounds("MENU_ITEM-View Files").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_git_panel_click_previews_and_promotes_tabs(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({ ".git": {}, "a.txt": "a", "b.txt": "b" }),
+            &[
+                ("a.txt", StatusCode::Modified),
+                ("b.txt", StatusCode::Modified),
+            ],
+        )
+        .await;
+        mount_git_panel(&workspace, &panel, &mut cx);
+        let first_row = "git-panel-entry-a.txt";
+        let second_row = "git-panel-entry-b.txt";
+        let click = |selector, modifiers, cx: &mut VisualTestContext| {
+            let bounds = cx
+                .debug_bounds(selector)
+                .expect("file row should be visible");
+            cx.simulate_click(bounds.center(), modifiers);
+            draw_panel_frames(cx);
+        };
+        let pane = workspace.read_with(&cx, |workspace, _| workspace.active_pane().clone());
+        let preview_id = |cx: &VisualTestContext| {
+            pane.read_with(cx, |pane, _| {
+                assert_eq!(pane.items_len(), 1);
+                pane.preview_item()
+                    .expect("expected a preview tab")
+                    .item_id()
+            })
+        };
+
+        click(first_row, Modifiers::none(), &mut cx);
+        let first = preview_id(&cx);
+        click(second_row, Modifiers::none(), &mut cx);
+        let second = preview_id(&cx);
+        assert_ne!(first, second);
+        workspace.read_with(&cx, |workspace, cx| {
+            let diff = workspace
+                .active_item_as::<SoloDiffView>(cx)
+                .expect("file diff");
+            assert_eq!(diff.entity_id(), second);
+            assert_eq!(
+                diff.project_path(cx).expect("diff path").path,
+                rel_path("b.txt").into_arc()
+            );
+        });
+        click(second_row, Modifiers::none(), &mut cx);
+        assert_eq!(preview_id(&cx), second);
+        click(second_row, Modifiers::alt(), &mut cx);
+        let source = preview_id(&cx);
+        assert_ne!(source, second);
+        assert_editor_opened_with_path(&workspace, Path::new("b.txt"), &mut cx);
+
+        click(first_row, Modifiers::none(), &mut cx);
+        let diff = preview_id(&cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.open_solo_diff(&menu::SecondaryConfirm, window, cx);
+        });
+        draw_panel_frames(&mut cx);
+        pane.read_with(&cx, |pane, _| {
+            assert!(pane.preview_item().is_none());
+            assert_eq!(pane.active_item().expect("regular diff").item_id(), diff);
+        });
+        click(second_row, Modifiers::alt(), &mut cx);
+        pane.read_with(&cx, |pane, _| {
+            assert_eq!(pane.items_len(), 2);
+            assert!(pane.items().any(|item| item.item_id() == diff));
+            assert!(pane.preview_item().is_some());
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.view_file(&ViewFile, window, cx);
+        });
+        cx.run_until_parked();
+        pane.read_with(&cx, |pane, _| {
+            assert_eq!(pane.items_len(), 2);
+            assert!(pane.preview_item().is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_git_panel_click_respects_settings(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({ ".git": {}, "file": "modified" }),
+            &[("file", StatusCode::Modified)],
+        )
+        .await;
+        for action in [
+            GitPanelClickBehavior::ProjectDiff,
+            GitPanelClickBehavior::ViewFile,
+            GitPanelClickBehavior::FileDiff,
+        ] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings
+                            .git_panel
+                            .get_or_insert_default()
+                            .entry_primary_click_action = Some(action);
+                        settings.preview_tabs.get_or_insert_default().enabled = Some(false);
+                    });
+                });
+            });
+            panel.update_in(&mut cx, |panel, window, cx| {
+                panel.selected_entry = entry_index_for_repo_path(panel, &repo_path("file"));
+                panel.open_selected_entry_on_click(false, window, cx);
+            });
+            cx.run_until_parked();
+            workspace.read_with(&cx, |workspace, cx| {
+                assert!(workspace.active_pane().read(cx).preview_item().is_none());
+                match action {
+                    GitPanelClickBehavior::ProjectDiff => {
+                        assert!(workspace.active_item_as::<ProjectDiff>(cx).is_some())
+                    }
+                    GitPanelClickBehavior::ViewFile => {
+                        assert!(workspace.active_item_as::<Editor>(cx).is_some())
+                    }
+                    GitPanelClickBehavior::FileDiff => {
+                        assert!(workspace.active_item_as::<SoloDiffView>(cx).is_some())
+                    }
+                }
+            });
+        }
     }
 
     #[gpui::test]
@@ -19844,13 +20119,17 @@ mod tests {
         let d_index = panel.read_with(cx, |panel, _| {
             panel.entry_by_path(&repo_path("d.txt")).unwrap()
         });
-        for _ in 0..2 {
-            panel.update_in(cx, |panel, window, cx| {
-                panel.selected_entry = Some(d_index);
-                panel.open_diff(&menu::Confirm, window, cx);
-            });
-            settle_branch_mode(cx);
-        }
+        panel.update_in(cx, |panel, window, cx| {
+            panel.selected_entry = Some(d_index);
+            panel.open_selected_entry_on_click(false, window, cx);
+        });
+        settle_branch_mode(cx);
+        assert_eq!(branch_diff_bases(&test.workspace, cx), ["origin/main"]);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.selected_entry = Some(d_index);
+            panel.open_diff(&menu::Confirm, window, cx);
+        });
+        settle_branch_mode(cx);
 
         assert_eq!(
             branch_diff_bases(&test.workspace, cx),

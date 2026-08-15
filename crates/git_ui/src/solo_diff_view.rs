@@ -75,6 +75,7 @@ impl SoloDiffView {
         repository: Entity<Repository>,
         diff_base: DiffBase,
         workspace: WeakEntity<Workspace>,
+        allow_preview: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
@@ -91,6 +92,11 @@ impl SoloDiffView {
         );
 
         if let Some(existing) = existing {
+            if !allow_preview && let Some(pane) = workspace.read(cx).pane_for(&existing) {
+                pane.update(cx, |pane, _| {
+                    pane.unpreview_item_if_preview(existing.entity_id());
+                });
+            }
             workspace.update(cx, |workspace, cx| {
                 workspace.activate_item(&existing, true, true, window, cx);
             });
@@ -133,8 +139,21 @@ impl SoloDiffView {
                     )
                 });
 
-                workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
-
+                workspace.active_pane().update(cx, |pane, cx| {
+                    let destination_index = if allow_preview {
+                        pane.replace_preview_item_id(view.entity_id(), window, cx)
+                    } else {
+                        None
+                    };
+                    pane.add_item(
+                        Box::new(view.clone()),
+                        false,
+                        true,
+                        destination_index,
+                        window,
+                        cx,
+                    );
+                });
                 view
             })
         })
@@ -674,6 +693,19 @@ impl Item for SoloDiffView {
         Some(Icon::new(IconName::Diff).color(Color::Muted))
     }
 
+    fn tab_content(
+        &self,
+        params: workspace::item::TabContentParams,
+        _window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        Label::new(self.tab_content_text(params.detail.unwrap_or_default(), cx))
+            .single_line()
+            .color(params.text_color())
+            .when(params.preview, |label| label.italic())
+            .into_any_element()
+    }
+
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
         let file_name = self
             .loaded_diff_buffer
@@ -1160,6 +1192,7 @@ mod tests {
                     repository.clone(),
                     DiffBase::Index,
                     workspace_handle.clone(),
+                    false,
                     window,
                     cx,
                 )
@@ -1257,6 +1290,7 @@ mod tests {
                     repository,
                     DiffBase::Staged,
                     workspace_handle,
+                    false,
                     window,
                     cx,
                 )

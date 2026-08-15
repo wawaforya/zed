@@ -872,6 +872,7 @@ impl GitPanel {
                     context_menu
                         .action("Open Diff", menu::Confirm.boxed_clone())
                         .action(titles.view_file, ViewFile.boxed_clone())
+                        .extend(self.reveal_in_project_panel_entry(target_kind, cx))
                         .separator()
                 })
                 .action(titles.copy_path, CopyPath.boxed_clone())
