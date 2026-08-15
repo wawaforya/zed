@@ -34,8 +34,32 @@ use zed_actions::{agent::AddSelectionToThread, assistant::InlineAssist, outline:
 
 const MAX_CODE_ACTION_MENU_LINES: u32 = 16;
 
+#[derive(Default, PartialEq)]
+struct EditorToolbarState {
+    inlay_hints_enabled: bool,
+    supports_inlay_hints: bool,
+    supports_semantic_tokens: bool,
+    has_folds: bool,
+}
+
+impl EditorToolbarState {
+    fn read(editor: &mut Editor, cx: &mut Context<Editor>) -> Self {
+        Self {
+            inlay_hints_enabled: editor.inlay_hints_enabled(),
+            supports_inlay_hints: editor.supports_inlay_hints(cx),
+            supports_semantic_tokens: editor.supports_semantic_tokens(cx),
+            has_folds: if editor.buffer().read(cx).is_singleton() {
+                editor.display_snapshot(cx).fold_snapshot().has_folds()
+            } else {
+                editor.has_any_buffer_folded(cx)
+            },
+        }
+    }
+}
+
 pub struct QuickActionBar {
-    _inlay_hints_enabled_subscription: Option<Subscription>,
+    _editor_subscription: Option<Subscription>,
+    editor_state: EditorToolbarState,
     _ai_settings_subscription: Subscription,
     active_item: Option<Box<dyn ItemHandle>>,
     buffer_search_bar: Entity<BufferSearchBar>,
@@ -66,7 +90,8 @@ impl QuickActionBar {
         });
 
         let mut this = Self {
-            _inlay_hints_enabled_subscription: None,
+            _editor_subscription: None,
+            editor_state: EditorToolbarState::default(),
             _ai_settings_subscription: ai_settings_subscription,
             active_item: None,
             buffer_search_bar,
@@ -141,7 +166,82 @@ impl Render for QuickActionBar {
         let code_action_enabled = editor_value.code_actions_enabled_for_toolbar(cx);
         let focus_handle = editor_value.focus_handle(cx);
 
-        let search_button = (editor.buffer_kind(cx) == ItemBufferKind::Singleton).then(|| {
+        let is_single_file = editor.buffer_kind(cx) == ItemBufferKind::Singleton;
+        let open_file_diff = is_single_file.then(|| {
+            IconButton::new("open file diff", IconName::Diff)
+                .icon_size(IconSize::Small)
+                .style(ButtonStyle::Subtle)
+                .tooltip(|_, cx| {
+                    Tooltip::with_meta("Open File Diff", None, "Unstaged changes only", cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(workspace) = this.workspace.upgrade()
+                        && let Some(editor) = this.active_editor()
+                        && let Some(path) = editor.project_path(cx)
+                    {
+                        git_ui::open_unstaged_file_diff(&workspace, &path, window, cx);
+                    }
+                }))
+        });
+
+        let soft_wrap_button = {
+            let editor = editor.clone();
+            QuickActionBarButton::new(
+                "toggle soft wrap",
+                IconName::TextWrap,
+                false,
+                Box::new(editor::actions::ToggleSoftWrap),
+                focus_handle.clone(),
+                "Toggle Soft Wrap",
+                move |_, window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        editor.toggle_soft_wrap(&editor::actions::ToggleSoftWrap, window, cx)
+                    });
+                },
+            )
+        };
+
+        let toggle_fold_button = {
+            let editor = editor.clone();
+            let (icon, label) = if self.editor_state.has_folds {
+                (IconName::ExpandVertical, "Unfold All")
+            } else {
+                (IconName::FoldVertical, "Fold All")
+            };
+            QuickActionBarButton::new(
+                "toggle fold all",
+                icon,
+                false,
+                Box::new(editor::actions::ToggleFoldAll),
+                focus_handle.clone(),
+                label,
+                move |_, window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        editor.toggle_fold_all(&editor::actions::ToggleFoldAll, window, cx);
+                    });
+                },
+            )
+        };
+
+        let run_current_file_button = is_single_file.then(|| {
+            let action = tasks_ui::Spawn::ByName {
+                task_name: "Run Current File".to_string(),
+                reveal_target: None,
+            };
+            QuickActionBarButton::new(
+                "run current file",
+                IconName::PlayOutlined,
+                false,
+                Box::new(action.clone()),
+                focus_handle.clone(),
+                "Run Current File",
+                move |_, window, cx| {
+                    window.dispatch_action(Box::new(action.clone()), cx);
+                },
+            )
+        });
+
+        let search_button = is_single_file.then(|| {
             QuickActionBarButton::new(
                 "toggle buffer search",
                 search::SEARCH_ICON,
@@ -714,6 +814,10 @@ impl Render for QuickActionBar {
             .gap(DynamicSpacing::Base01.rems(cx))
             .children(self.render_repl_menu(cx))
             .children(self.render_preview_button(cx))
+            .children(open_file_diff)
+            .child(soft_wrap_button)
+            .child(toggle_fold_button)
+            .children(run_current_file_button)
             .children(search_button)
             .when(
                 AgentSettings::get_global(cx).enabled(cx) && AgentSettings::get_global(cx).button,
@@ -784,46 +888,201 @@ impl ToolbarItemView for QuickActionBar {
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
         self.active_item = active_pane_item.map(ItemHandle::boxed_clone);
-        if let Some(active_item) = active_pane_item {
-            self._inlay_hints_enabled_subscription.take();
-
-            if let Some(editor) = active_item.downcast::<Editor>() {
-                let (
-                    mut inlay_hints_enabled,
-                    mut supports_inlay_hints,
-                    mut supports_semantic_tokens,
-                ) = editor.update(cx, |editor, cx| {
-                    (
-                        editor.inlay_hints_enabled(),
-                        editor.supports_inlay_hints(cx),
-                        editor.supports_semantic_tokens(cx),
-                    )
-                });
-                self._inlay_hints_enabled_subscription =
-                    Some(cx.observe(&editor, move |_, editor, cx| {
-                        let (
-                            new_inlay_hints_enabled,
-                            new_supports_inlay_hints,
-                            new_supports_semantic_tokens,
-                        ) = editor.update(cx, |editor, cx| {
-                            (
-                                editor.inlay_hints_enabled(),
-                                editor.supports_inlay_hints(cx),
-                                editor.supports_semantic_tokens(cx),
-                            )
-                        });
-                        let should_notify = inlay_hints_enabled != new_inlay_hints_enabled
-                            || supports_inlay_hints != new_supports_inlay_hints
-                            || supports_semantic_tokens != new_supports_semantic_tokens;
-                        inlay_hints_enabled = new_inlay_hints_enabled;
-                        supports_inlay_hints = new_supports_inlay_hints;
-                        supports_semantic_tokens = new_supports_semantic_tokens;
-                        if should_notify {
-                            cx.notify()
-                        }
-                    }));
-            }
+        self._editor_subscription = None;
+        if let Some(editor) = self.active_editor() {
+            self.editor_state = editor.update(cx, EditorToolbarState::read);
+            self._editor_subscription = Some(cx.observe(&editor, |this, editor, cx| {
+                let state = editor.update(cx, EditorToolbarState::read);
+                if state != this.editor_state {
+                    this.editor_state = state;
+                    cx.notify();
+                }
+            }));
         }
         self.get_toolbar_item_location()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workspace::MultiWorkspace;
+
+    #[gpui::test]
+    async fn test_quick_action_bar_opens_only_unstaged_changes(cx: &mut gpui::TestAppContext) {
+        use git::repository::RepoPath;
+        use git::status::{StatusCode, TrackedStatus};
+        use git_ui::solo_diff_view::SoloDiffView;
+        use project::git_store::diff_buffer_list::DiffBase;
+        use util::path;
+
+        let app_state = crate::zed::tests::init_test(cx);
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                "partial.rs": "working\n",
+                "staged.rs": "reviewed\n",
+                "unstaged.rs": "working\n",
+            }),
+        )
+        .await;
+        let status = |index_status, worktree_status| {
+            TrackedStatus {
+                index_status,
+                worktree_status,
+            }
+            .into()
+        };
+        let modified = StatusCode::Modified;
+        let unchanged = StatusCode::Unmodified;
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                ("partial.rs", status(modified, modified)),
+                ("staged.rs", status(modified, unchanged)),
+                ("unstaged.rs", status(unchanged, modified)),
+            ],
+        );
+        let cases = [
+            ("partial.rs", "reviewed\n", true),
+            ("staged.rs", "reviewed\n", false),
+            ("unstaged.rs", "head\n", true),
+        ];
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            for (name, index, _) in cases {
+                let path = RepoPath::new(name).expect("repository path");
+                state.head_contents.insert(path.clone(), "head\n".into());
+                state.index_contents.insert(path, index.into());
+            }
+        })
+        .expect("repository");
+        let project = project::Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let (root, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+        cx.run_until_parked();
+        let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+        let repository = project.read_with(cx, |project, cx| {
+            project.active_repository(cx).expect("repository")
+        });
+        for (name, index, has_changes) in cases {
+            let path = RepoPath::new(name).expect("repository path");
+            let project_path = repository.read_with(cx, |repository, cx| {
+                repository
+                    .repo_path_to_project_path(&path, cx)
+                    .expect("file")
+            });
+            let source = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_path(project_path, None, true, window, cx)
+                })
+                .await
+                .expect("source file");
+            let click = |cx: &mut gpui::VisualTestContext| {
+                cx.run_until_parked();
+                cx.refresh().expect("render quick actions");
+                let bounds = cx.debug_bounds("ICON-Diff").expect("Open File Diff");
+                cx.simulate_click(bounds.center(), Default::default());
+                cx.run_until_parked();
+                workspace.read_with(cx, |workspace, cx| {
+                    let pane = workspace.active_pane().read(cx);
+                    let diff = workspace.active_item_as::<SoloDiffView>(cx).expect("diff");
+                    assert_eq!(
+                        pane.preview_item().expect("preview").item_id(),
+                        diff.entity_id()
+                    );
+                    assert_eq!(
+                        diff.read(cx)
+                            .diff_base_for_repo_path(&repository, &path, cx),
+                        Some(DiffBase::Index)
+                    );
+                    let editor = workspace.active_item_as::<Editor>(cx).expect("diff editor");
+                    let buffer = editor.read(cx).buffer().read(cx);
+                    assert_eq!(buffer.snapshot(cx).has_diff_hunks(), has_changes, "{name}");
+                    if has_changes {
+                        let file = buffer.all_buffers_iter().next().expect("file");
+                        let changes = buffer.diff_for(file.read(cx).remote_id()).expect("changes");
+                        assert_eq!(
+                            changes.read(cx).base_text_string(cx).as_deref(),
+                            Some(index)
+                        );
+                    }
+                    diff
+                })
+            };
+            let first = click(cx);
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.activate_item(source.as_ref(), true, true, window, cx);
+            });
+            assert_eq!(click(cx), first);
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.activate_item(source.as_ref(), true, true, window, cx);
+            });
+            cx.run_until_parked();
+            cx.dispatch_action(git::OpenFileDiff);
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                let diff = workspace
+                    .active_item_as::<SoloDiffView>(cx)
+                    .expect("regular diff");
+                assert_eq!(
+                    diff.read(cx)
+                        .diff_base_for_repo_path(&repository, &path, cx),
+                    Some(DiffBase::Head)
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_quick_action_bar_fold_toggle(cx: &mut gpui::TestAppContext) {
+        let app_state = crate::zed::tests::init_test(cx);
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+        let (root, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+        let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+        let editor = workspace
+            .update_in(cx, Editor::new_in_workspace)
+            .await
+            .expect("new editor");
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("one\n    first\ntwo\n    second\n", window, cx);
+        });
+        let click = |selector, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.refresh().expect("render quick actions");
+            let bounds = cx.debug_bounds(selector).expect("toolbar button");
+            cx.simulate_click(bounds.center(), Default::default());
+            cx.run_until_parked();
+        };
+        let folds = |cx: &mut gpui::VisualTestContext| {
+            editor.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                snapshot
+                    .folds_in_range(editor::MultiBufferOffset(0)..snapshot.buffer_snapshot().len())
+                    .count()
+            })
+        };
+        click("ICON-FoldVertical", cx);
+        assert_eq!(folds(cx), 2);
+        click("ICON-ExpandVertical", cx);
+        assert_eq!(folds(cx), 0);
+        editor.update_in(cx, |editor, window, cx| {
+            let range = editor::MultiBufferOffset(3)..editor::MultiBufferOffset(13);
+            editor.fold_ranges(vec![range], false, window, cx);
+        });
+        assert_eq!(folds(cx), 1);
+        click("ICON-ExpandVertical", cx);
+        assert_eq!(folds(cx), 0);
+        let wrap = editor.read_with(cx, |editor, cx| editor.soft_wrap_mode(cx));
+        click("ICON-TextWrap", cx);
+        assert_ne!(
+            editor.read_with(cx, |editor, cx| editor.soft_wrap_mode(cx)),
+            wrap
+        );
+        assert!(cx.debug_bounds("ICON-PlayOutlined").is_some());
     }
 }

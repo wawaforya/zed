@@ -13690,6 +13690,7 @@ mod tests {
                 .expect("OpenFileDiff should activate a solo diff");
             assert_eq!(view.read(cx).tab_content_text(0, cx), "partial.rs");
             assert_eq!(workspace.items_of_type::<SoloDiffView>(cx).count(), 3);
+            assert!(workspace.active_pane().read(cx).preview_item().is_none());
         });
     }
 

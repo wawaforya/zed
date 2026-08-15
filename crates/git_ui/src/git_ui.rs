@@ -324,6 +324,7 @@ pub fn init(cx: &mut App) {
             div.when_some(
                 file_diff_entry(workspace, cx),
                 |div, (entry, repository, diff_base)| {
+                    let allow_preview = workspace.active_item_as::<DiffBufferList>(cx).is_none();
                     let workspace = workspace.weak_handle();
                     div.on_action(move |_: &git::OpenFileDiff, window, cx| {
                         open_file_diff(
@@ -331,6 +332,7 @@ pub fn init(cx: &mut App) {
                             repository.clone(),
                             diff_base.clone(),
                             workspace.clone(),
+                            allow_preview,
                             window,
                             cx,
                         );
@@ -364,6 +366,7 @@ fn open_file_diff(
     repository: Entity<Repository>,
     diff_base: DiffBase,
     workspace: WeakEntity<Workspace>,
+    allow_preview: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -373,7 +376,7 @@ fn open_file_diff(
             repository,
             diff_base,
             workspace.clone(),
-            false,
+            allow_preview,
             window,
             cx,
         )
@@ -381,12 +384,61 @@ fn open_file_diff(
     });
 }
 
+pub fn open_unstaged_file_diff(
+    workspace: &Entity<Workspace>,
+    project_path: &project::ProjectPath,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some((entry, repository)) = file_diff_target(workspace.read(cx), project_path, cx) else {
+        return;
+    };
+    open_file_diff(
+        entry,
+        repository,
+        DiffBase::Index,
+        workspace.downgrade(),
+        true,
+        window,
+        cx,
+    );
+}
+
 fn file_diff_entry(
     workspace: &Workspace,
     cx: &App,
 ) -> Option<(GitStatusEntry, Entity<Repository>, DiffBase)> {
     let project_path = workspace.active_item(cx)?.project_path(cx)?;
+    let (entry, repository) = file_diff_target(workspace, &project_path, cx)?;
+    // Panel selection can point at a different section after switching
+    // diff tabs, so prefer the active view's base.
+    let diff_base = workspace
+        .active_item_as::<SoloDiffView>(cx)
+        .and_then(|solo_diff| {
+            solo_diff
+                .read(cx)
+                .diff_base_for_repo_path(&repository, &entry.repo_path, cx)
+        })
+        .or_else(|| {
+            let diff_list = workspace.active_item_as::<DiffBufferList>(cx)?;
+            let diff_list = diff_list.read(cx);
+            match diff_list.diff_base() {
+                diff_base @ (DiffBase::Head | DiffBase::Index | DiffBase::Staged) => {
+                    Some(diff_base.clone())
+                }
+                // SoloDiffView does not load merge-base diffs.
+                DiffBase::Merge { .. } => None,
+            }
+        })
+        .unwrap_or(DiffBase::Head);
+    Some((entry, repository, diff_base))
+}
 
+fn file_diff_target(
+    workspace: &Workspace,
+    project_path: &project::ProjectPath,
+    cx: &App,
+) -> Option<(GitStatusEntry, Entity<Repository>)> {
     workspace
         .project()
         .read(cx)
@@ -395,29 +447,8 @@ fn file_diff_entry(
         .find_map(|repository| {
             let repo_path = repository
                 .read(cx)
-                .project_path_to_repo_path(&project_path, cx)?;
+                .project_path_to_repo_path(project_path, cx)?;
             let status_entry = repository.read(cx).status_for_path(&repo_path)?;
-            // Panel selection can point at a different section after switching
-            // diff tabs, so prefer the active view's base.
-            let diff_base = workspace
-                .active_item_as::<SoloDiffView>(cx)
-                .and_then(|solo_diff| {
-                    solo_diff
-                        .read(cx)
-                        .diff_base_for_repo_path(repository, &repo_path, cx)
-                })
-                .or_else(|| {
-                    let diff_list = workspace.active_item_as::<DiffBufferList>(cx)?;
-                    let diff_list = diff_list.read(cx);
-                    match diff_list.diff_base() {
-                        diff_base @ (DiffBase::Head | DiffBase::Index | DiffBase::Staged) => {
-                            Some(diff_base.clone())
-                        }
-                        // SoloDiffView does not load merge-base diffs.
-                        DiffBase::Merge { .. } => None,
-                    }
-                })
-                .unwrap_or(DiffBase::Head);
             Some((
                 GitStatusEntry {
                     repo_path,
@@ -426,7 +457,6 @@ fn file_diff_entry(
                     diff_stat: status_entry.diff_stat,
                 },
                 repository.clone(),
-                diff_base,
             ))
         })
 }
