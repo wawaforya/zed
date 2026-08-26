@@ -152,9 +152,16 @@ struct SelectionLayout {
     user_name: Option<SharedString>,
 }
 
+enum InlineBlamePlacement {
+    Inline(InlineBlameLayout),
+    StatusBarFallback,
+    Hidden,
+}
+
 struct InlineBlameLayout {
     element: AnyElement,
-    bounds: Bounds<Pixels>,
+    visible_bounds: Bounds<Pixels>,
+    display_row: DisplayRow,
     buffer_id: BufferId,
     entry: BlameEntry,
 }
@@ -2238,10 +2245,12 @@ impl EditorElement {
 
     fn layout_inline_blame(
         &self,
-        display_row: DisplayRow,
-        row_info: &RowInfo,
-        line_layout: &LineWithInvisibles,
-        crease_trailer: Option<&CreaseTrailerLayout>,
+        selection_head: DisplayPoint,
+        editor_snapshot: &EditorSnapshot,
+        visible_rows: Range<DisplayRow>,
+        line_layouts: &[LineWithInvisibles],
+        crease_trailers: &[Option<CreaseTrailerLayout>],
+        text_hitbox: &Hitbox,
         em_width: Pixels,
         content_origin: gpui::Point<Pixels>,
         scroll_position: gpui::Point<ScrollOffset>,
@@ -2249,17 +2258,20 @@ impl EditorElement {
         line_height: Pixels,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<InlineBlameLayout> {
-        if !self
-            .editor
-            .update(cx, |editor, cx| editor.render_git_blame_inline(window, cx))
-        {
-            return None;
+    ) -> InlineBlamePlacement {
+        if !self.editor.read(cx).render_git_blame_inline(window, cx) {
+            return InlineBlamePlacement::Hidden;
         }
 
+        let cursor_point = editor_snapshot.display_point_to_point(selection_head, Bias::Left);
+        let Some((buffer_id, entry)) = self.editor.update(cx, |editor, cx| {
+            editor.git_blame_entry_at_point(cursor_point, editor_snapshot.buffer_snapshot(), cx)
+        }) else {
+            return InlineBlamePlacement::Hidden;
+        };
+
         let editor = self.editor.read(cx);
-        let blame = editor.blame.clone()?;
-        let padding = {
+        let configured_padding = {
             const INLINE_ACCEPT_SUGGESTION_EM_WIDTHS: f32 = 14.;
 
             let mut padding = ProjectSettings::get_global(cx).git.inline_blame.padding as f32;
@@ -2276,19 +2288,34 @@ impl EditorElement {
             padding * em_width
         };
 
-        let (buffer_id, entry) = blame
-            .update(cx, |blame, cx| {
-                blame.blame_for_rows(&[*row_info], cx).next()
-            })
-            .flatten()?;
+        let line_start_row = editor_snapshot.prev_line_boundary(cursor_point).1.row();
+        let display_row = editor_snapshot.next_line_boundary(cursor_point).1.row();
+        let is_soft_wrapped = line_start_row != display_row;
+        if !visible_rows.contains(&display_row) {
+            return if is_soft_wrapped {
+                InlineBlamePlacement::StatusBarFallback
+            } else {
+                InlineBlamePlacement::Hidden
+            };
+        }
 
-        let mut element = render_inline_blame_entry(entry.clone(), &self.style, cx)?;
+        let line_index = display_row.minus(visible_rows.start) as usize;
+        let Some(line_layout) = line_layouts.get(line_index) else {
+            return InlineBlamePlacement::Hidden;
+        };
+        let Some(crease_trailer) = crease_trailers.get(line_index) else {
+            return InlineBlamePlacement::Hidden;
+        };
+
+        let Some(mut element) = render_inline_blame_entry(entry.clone(), &self.style, cx) else {
+            return InlineBlamePlacement::Hidden;
+        };
 
         let start_y =
             content_origin.y + line_height * ((display_row.as_f64() - scroll_position.y) as f32);
 
         let start_x = {
-            let line_end = if let Some(crease_trailer) = crease_trailer {
+            let line_end = if let Some(crease_trailer) = crease_trailer.as_ref() {
                 crease_trailer.bounds.right()
             } else {
                 Pixels::from(
@@ -2297,6 +2324,15 @@ impl EditorElement {
                 )
             };
 
+            let padding = if is_soft_wrapped {
+                let maximum_padding = cmp::max(
+                    text_hitbox.bounds.right() - line_end - em_width,
+                    Pixels::ZERO,
+                );
+                cmp::min(configured_padding, maximum_padding)
+            } else {
+                configured_padding
+            };
             let padded_line_end = line_end + padding;
 
             let min_column_in_pixels = column_pixels(
@@ -2315,12 +2351,18 @@ impl EditorElement {
         let absolute_offset = point(start_x, start_y);
         let size = element.layout_as_root(AvailableSpace::min_size(), window, cx);
         let bounds = Bounds::new(absolute_offset, size);
+        let visible_bounds = bounds.intersect(&text_hitbox.bounds);
+
+        if is_soft_wrapped && visible_bounds.size.width < em_width {
+            return InlineBlamePlacement::StatusBarFallback;
+        }
 
         element.prepaint_as_root(absolute_offset, AvailableSpace::min_size(), window, cx);
 
-        Some(InlineBlameLayout {
+        InlineBlamePlacement::Inline(InlineBlameLayout {
             element,
-            bounds,
+            visible_bounds,
+            display_row,
             buffer_id,
             entry,
         })
@@ -9465,7 +9507,7 @@ impl Element for EditorElement {
                     let longest_line_blame_width = self
                         .editor
                         .update(cx, |editor, cx| {
-                            if !editor.show_git_blame_inline {
+                            if is_minimap || !editor.show_git_blame_inline {
                                 return None;
                             }
                             // Blame is only painted inline for the Inline location, so
@@ -9765,6 +9807,7 @@ impl Element for EditorElement {
                     );
 
                     let mut inline_blame_layout = None;
+                    let mut inline_blame_status_bar_fallback = false;
                     let mut inline_code_actions = None;
                     if let Some(newest_selection_head) = newest_selection_head {
                         let display_row = newest_selection_head.row();
@@ -9782,43 +9825,40 @@ impl Element for EditorElement {
                                 cx,
                             );
 
-                            let line_ix = display_row.minus(start_row) as usize;
-                            if let (Some(row_info), Some(line_layout), Some(crease_trailer)) = (
-                                row_infos.get(line_ix),
-                                line_layouts.get(line_ix),
-                                crease_trailers.get(line_ix),
+                            match self.layout_inline_blame(
+                                newest_selection_head,
+                                &snapshot,
+                                start_row..end_row,
+                                &line_layouts,
+                                &crease_trailers,
+                                &text_hitbox,
+                                em_width,
+                                content_origin,
+                                scroll_position,
+                                scroll_pixel_position,
+                                line_height,
+                                window,
+                                cx,
                             ) {
-                                let crease_trailer_layout = crease_trailer.as_ref();
-                                if let Some(layout) = self.layout_inline_blame(
-                                    display_row,
-                                    row_info,
-                                    line_layout,
-                                    crease_trailer_layout,
-                                    em_width,
-                                    content_origin,
-                                    scroll_position,
-                                    scroll_pixel_position,
-                                    line_height,
-                                    window,
-                                    cx,
-                                ) {
-                                    inline_blame_layout = Some(layout);
+                                InlineBlamePlacement::Inline(layout) => {
                                     // Blame overrides inline diagnostics
-                                    inline_diagnostics.remove(&display_row);
+                                    inline_diagnostics.remove(&layout.display_row);
+                                    inline_blame_layout = Some(layout);
                                 }
-                            } else {
-                                log::error!(
-                                    "bug: line_ix {} is out of bounds - row_infos.len(): {}, \
-                                    line_layouts.len(): {}, \
-                                    crease_trailers.len(): {}",
-                                    line_ix,
-                                    row_infos.len(),
-                                    line_layouts.len(),
-                                    crease_trailers.len(),
-                                );
+                                InlineBlamePlacement::StatusBarFallback => {
+                                    inline_blame_status_bar_fallback = true;
+                                }
+                                InlineBlamePlacement::Hidden => {}
                             }
                         }
                     }
+
+                    self.editor.update(cx, |editor, cx| {
+                        editor.set_inline_blame_status_bar_fallback(
+                            inline_blame_status_bar_fallback,
+                            cx,
+                        );
+                    });
 
                     let blamed_display_rows = self.layout_blame_entries(
                         &row_infos,
@@ -10288,9 +10328,13 @@ impl Element for EditorElement {
                         content_origin,
                         gutter_hitbox: gutter_hitbox.clone(),
                         text_hitbox: text_hitbox.clone(),
-                        inline_blame_bounds: inline_blame_layout
-                            .as_ref()
-                            .map(|layout| (layout.bounds, layout.buffer_id, layout.entry.clone())),
+                        inline_blame_bounds: inline_blame_layout.as_ref().map(|layout| {
+                            (
+                                layout.visible_bounds,
+                                layout.buffer_id,
+                                layout.entry.clone(),
+                            )
+                        }),
                         display_hunks: display_hunks.clone(),
                         diff_hunk_control_bounds,
                     });
@@ -12949,7 +12993,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_status_bar_blame_location_reserves_no_scroll_width(cx: &mut TestAppContext) {
+    async fn test_inline_blame_placement(cx: &mut TestAppContext) {
         struct FixedWidthBlameRenderer;
 
         impl BlameRenderer for FixedWidthBlameRenderer {
@@ -13136,6 +13180,114 @@ mod tests {
             state.position_map.scroll_max.x < scroll_max_with_inline_blame,
             "Blame in the status bar should not reserve horizontal scroll room"
         );
+
+        cx.update(|_, cx| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .git
+                        .get_or_insert_default()
+                        .inline_blame
+                        .get_or_insert_default()
+                        .location = Some(settings::InlineBlameLocation::Inline);
+                });
+            });
+        });
+        editor.update(cx, |editor, cx| {
+            editor.set_soft_wrap_mode(language_settings::SoftWrap::EditorWidth, cx);
+        });
+        let draw = |cx: &mut VisualTestContext, width, height| {
+            let viewport = size(px(width), px(height));
+            cx.simulate_resize(viewport);
+            let (_, state) = cx.draw(Default::default(), viewport, |_, _| {
+                EditorElement::new(&editor, style.clone())
+            });
+            state.position_map
+        };
+        let fallback = |cx: &VisualTestContext| {
+            editor.read_with(cx, |editor, _| editor.inline_blame_status_bar_fallback())
+        };
+        for column in [0, 100, 200] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                    let cursor = Point::new(0, column);
+                    selections.select_ranges([cursor..cursor]);
+                });
+            });
+            let map = draw(cx, 226., 500.);
+            let last_display_row = map.snapshot.max_point().row();
+            assert!(
+                last_display_row > DisplayRow(1),
+                "the line should wrap at least twice"
+            );
+            let (bounds, ..) = map
+                .inline_blame_bounds
+                .as_ref()
+                .expect("inline blame should be visible at the end of the wrapped line");
+            let expected_y = map.text_hitbox.bounds.origin.y
+                + map.line_height * ((last_display_row.as_f64() - map.scroll_position.y) as f32);
+            assert_eq!(bounds.origin.y, expected_y);
+            assert!(bounds.size.width >= map.em_layout_width);
+            assert!(bounds.right() <= map.text_hitbox.bounds.right());
+            assert!(!fallback(cx));
+        }
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_ranges([Point::zero()..Point::zero()]);
+            });
+        });
+        let short_viewport = draw(cx, 226., 60.);
+        assert_eq!(short_viewport.scroll_position.y, 0.);
+        assert!(short_viewport.inline_blame_bounds.is_none());
+        assert!(fallback(cx), "the last visual row is below the viewport");
+        assert!(draw(cx, 226., 500.).inline_blame_bounds.is_some());
+        assert!(!fallback(cx));
+
+        cx.update(|_, cx| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .git
+                        .get_or_insert_default()
+                        .inline_blame
+                        .get_or_insert_default()
+                        .min_column = Some(50);
+                });
+            });
+        });
+        assert!(draw(cx, 226., 500.).inline_blame_bounds.is_none());
+        assert!(fallback(cx));
+        assert!(draw(cx, 600., 500.).inline_blame_bounds.is_some());
+        assert!(!fallback(cx));
+        assert!(draw(cx, 226., 500.).inline_blame_bounds.is_none());
+        assert!(fallback(cx));
+
+        editor.update(cx, |editor, cx| {
+            editor.set_soft_wrap_mode(language_settings::SoftWrap::None, cx);
+        });
+        draw(cx, 226., 500.);
+        assert!(!fallback(cx));
+        editor.update(cx, |editor, cx| {
+            editor.set_soft_wrap_mode(language_settings::SoftWrap::EditorWidth, cx);
+        });
+        assert!(draw(cx, 226., 500.).inline_blame_bounds.is_none());
+        assert!(fallback(cx));
+
+        cx.update(|_, cx| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .git
+                        .get_or_insert_default()
+                        .inline_blame
+                        .get_or_insert_default()
+                        .min_column = Some(0);
+                });
+            });
+        });
+        assert!(draw(cx, 226., 500.).inline_blame_bounds.is_some());
+        assert!(!fallback(cx));
     }
 
     #[gpui::test]

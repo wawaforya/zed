@@ -394,26 +394,44 @@ impl Editor {
             return None;
         }
 
-        let blame = self.blame.as_ref()?;
         let snapshot = self.display_snapshot(cx);
         let cursor = self.selections.newest::<Point>(&snapshot).head();
-        let (buffer, point) = snapshot.buffer_snapshot().point_to_buffer_point(cursor)?;
-
-        blame
-            .update(cx, |blame, cx| {
-                blame
-                    .blame_for_rows(
-                        &[RowInfo {
-                            buffer_id: Some(buffer.remote_id()),
-                            buffer_row: Some(point.row),
-                            ..Default::default()
-                        }],
-                        cx,
-                    )
-                    .next()
-            })
-            .flatten()
+        self.git_blame_entry_at_point(cursor, snapshot.buffer_snapshot(), cx)
             .map(|(_, entry)| entry)
+    }
+
+    pub(super) fn git_blame_entry_at_point(
+        &self,
+        cursor: Point,
+        snapshot: &MultiBufferSnapshot,
+        cx: &mut App,
+    ) -> Option<(BufferId, BlameEntry)> {
+        // Soft-wrap continuation rows have no buffer ID or row number of their own.
+        let (buffer, point) = snapshot.point_to_buffer_point(cursor)?;
+        let row_info = RowInfo {
+            buffer_id: Some(buffer.remote_id()),
+            buffer_row: Some(point.row),
+            ..Default::default()
+        };
+        self.blame
+            .as_ref()?
+            .update(cx, |blame, cx| blame.blame_for_rows(&[row_info], cx).next())
+            .flatten()
+    }
+
+    pub fn inline_blame_status_bar_fallback(&self) -> bool {
+        self.inline_blame_status_bar_fallback
+    }
+
+    pub(super) fn set_inline_blame_status_bar_fallback(
+        &mut self,
+        fallback: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_blame_status_bar_fallback != fallback {
+            self.inline_blame_status_bar_fallback = fallback;
+            cx.notify();
+        }
     }
 
     pub fn show_git_blame_gutter(&self) -> bool {
@@ -1967,8 +1985,9 @@ impl Editor {
     }
 
     pub(super) fn render_git_blame_inline(&self, window: &Window, cx: &App) -> bool {
-        ProjectSettings::get_global(cx).git.inline_blame.location
-            == project::project_settings::InlineBlameLocation::Inline
+        !self.mode().is_minimap()
+            && ProjectSettings::get_global(cx).git.inline_blame.location
+                == project::project_settings::InlineBlameLocation::Inline
             && self.show_git_blame_inline
             && (self.focus_handle.is_focused(window) || self.inline_blame_popover.is_some())
             && !self.newest_selection_head_on_empty_line(cx)
@@ -1976,6 +1995,7 @@ impl Editor {
     }
 
     pub(super) fn start_inline_blame_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inline_blame_status_bar_fallback = false;
         if let Some(delay) = ProjectSettings::get_global(cx).git.inline_blame_delay() {
             self.show_git_blame_inline = false;
 
