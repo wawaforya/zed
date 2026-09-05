@@ -440,10 +440,12 @@ impl SoloDiffView {
 
         let mut stage = false;
         let mut unstage = false;
+        let mut restore_unstaged = false;
         for hunk in editor.diff_hunks_in_ranges(&ranges, &snapshot) {
             match self.diff_base {
                 DiffBase::Index => {
                     stage = true;
+                    restore_unstaged |= !hunk.is_created_file();
                 }
                 DiffBase::Staged => {
                     unstage = true;
@@ -485,7 +487,11 @@ impl SoloDiffView {
             stage,
             unstage,
             // The staged view is read-only, so restoring its hunks is a no-op.
-            restore: (stage || unstage) && self.diff_base != DiffBase::Staged,
+            restore: match self.diff_base {
+                DiffBase::Staged => false,
+                DiffBase::Index => restore_unstaged,
+                _ => stage || unstage,
+            },
             prev_next,
             selection,
             show_stage_file,
