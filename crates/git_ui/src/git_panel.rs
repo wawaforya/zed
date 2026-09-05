@@ -3037,17 +3037,20 @@ impl GitPanel {
         let Some(repository) = self.active_repository.clone() else {
             return;
         };
-        let diff_base = Self::diff_base_for_section(
-            self.selected_entry
-                .and_then(|index| self.section_for_entry_index(index)),
-        );
+        let selected_section = self.selected_entry
+            .and_then(|index| self.section_for_entry_index(index));
         let entries = self.effective_status_entries();
         let allow_preview = allow_preview && entries.len() == 1;
         for entry in entries {
+            let section = self.entries.iter().enumerate().filter_map(|(index, candidate)| {
+                candidate.status_entry()
+                    .filter(|candidate| candidate.repo_path == entry.repo_path)
+                    .and_then(|_| self.section_for_entry_index(index))
+            }).max_by_key(|section| Some(*section) == selected_section);
             SoloDiffView::open_or_focus(
                 entry,
                 repository.clone(),
-                diff_base.clone(),
+                Self::diff_base_for_section(section),
                 self.workspace.clone(),
                 allow_preview,
                 window,
