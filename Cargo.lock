@@ -7164,6 +7164,7 @@ dependencies = [
  "smallvec",
  "strum 0.28.0",
  "sysinfo 0.39.6",
+ "tab_switcher",
  "task",
  "telemetry",
  "terminal",

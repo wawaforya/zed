@@ -334,6 +334,7 @@ mod tests {
                 file,
             ],
             is_shallow_boundary: false,
+            history_path: None,
         };
         let state = super::load_commit_hunk(commit, &path, 7, &mut cx.to_async()).await;
         let super::BlameDiffState::Ready(hunk) = state else {
@@ -381,6 +382,7 @@ mod tests {
                     Vec::new()
                 },
                 is_shallow_boundary,
+                history_path: None,
             };
             assert!(matches!(
                 super::load_commit_hunk(commit, &path, 1, &mut cx.to_async()).await,

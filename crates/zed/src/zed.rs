@@ -6359,6 +6359,7 @@ mod tests {
                 "file_finder",
                 "git",
                 "git_graph",
+                "git_graph_next",
                 "git_panel",
                 "git_picker",
                 "go_to_line",

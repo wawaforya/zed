@@ -93,6 +93,7 @@ rand.workspace = true
 remote_connection = { workspace = true, features = ["test-support"] }
 search.workspace = true
 settings = { workspace = true, features = ["test-support"] }
+tab_switcher.workspace = true
 task.workspace = true
 tree-sitter-md.workspace = true
 unindent.workspace = true

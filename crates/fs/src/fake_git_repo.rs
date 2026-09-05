@@ -311,6 +311,53 @@ impl GitRepository for FakeGitRepository {
         .boxed()
     }
 
+    fn load_commit_with_base(
+        &self,
+        commit: String,
+        base_commit: Option<String>,
+        ignore_shallow_boundary: bool,
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<git::repository::CommitDiff>> {
+        let Some(base) = base_commit else {
+            return self.load_commit(commit, ignore_shallow_boundary, cx);
+        };
+        self.with_state_async(false, move |state| {
+            let snapshot = |sha: &str| {
+                if state.refs.get("HEAD").is_some_and(|head| head == sha) {
+                    return Ok(&state.head_contents);
+                }
+                state
+                    .commit_history
+                    .iter()
+                    .find(|entry| entry.sha == sha)
+                    .map(|entry| &entry.head_contents)
+                    .with_context(|| format!("Unknown commit: {sha}"))
+            };
+            let from = snapshot(&base)?;
+            let to = snapshot(&commit)?;
+            let files = from
+                .keys()
+                .chain(to.keys())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .filter(|path| from.get(*path) != to.get(*path))
+                .map(|path| git::repository::CommitFile {
+                    path: path.clone(),
+                    old_content: from.get(path).cloned(),
+                    new_content: to.get(path).cloned(),
+                    is_binary: [from.get(path), to.get(path)]
+                        .into_iter()
+                        .flatten()
+                        .any(|content| git::repository::is_binary_content(content)),
+                })
+                .collect();
+            Ok(git::repository::CommitDiff {
+                files,
+                is_shallow_boundary: false,
+            })
+        })
+    }
+
     fn set_index_text(
         &self,
         path: RepoPath,
@@ -1620,7 +1667,7 @@ impl GitRepository for FakeGitRepository {
 
     fn initial_graph_data(
         &self,
-        _log_source: LogSource,
+        log_source: LogSource,
         _log_order: LogOrder,
         request_tx: Sender<Vec<Arc<InitialGraphCommitData>>>,
     ) -> BoxFuture<'_, Result<()>> {
@@ -1630,7 +1677,21 @@ impl GitRepository for FakeGitRepository {
             let (graph_commits, simulated_error) =
                 fs.with_git_state(&dot_git_path, false, |state| {
                     (
-                        state.graph_commits.clone(),
+                        state
+                            .graph_commits
+                            .iter()
+                            .filter(|commit| {
+                                if !matches!(log_source, LogSource::Author { .. }) {
+                                    return true;
+                                }
+                                match state.commit_data.get(&commit.sha) {
+                                    Some(FakeCommitDataEntry::Success(data)) => log_source
+                                        .matches_author(&data.author_name, &data.author_email),
+                                    _ => false,
+                                }
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>(),
                         state.simulated_graph_error.clone(),
                     )
                 })?;
@@ -1649,7 +1710,7 @@ impl GitRepository for FakeGitRepository {
 
     fn search_commits(
         &self,
-        _log_source: LogSource,
+        log_source: LogSource,
         search_args: SearchCommitArgs,
         request_tx: Sender<Oid>,
     ) -> BoxFuture<'_, Result<()>> {
@@ -1670,6 +1731,11 @@ impl GitRepository for FakeGitRepository {
                         let FakeCommitDataEntry::Success(commit_data) = entry else {
                             return None;
                         };
+                        if !log_source
+                            .matches_author(&commit_data.author_name, &commit_data.author_email)
+                        {
+                            return None;
+                        }
                         if let Some(hash_query) = hash_query.as_ref() {
                             return sha
                                 .to_string()
