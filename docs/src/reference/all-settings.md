@@ -6691,7 +6691,7 @@ These settings belong inside the `project_panel` object.
 | Setting                | Default     | Description                                                                                                          |
 | ---------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------- |
 | `hide_gitignore`       | `false`     | Hide Git-ignored entries.                                                                                            |
-| `title_tooltip_delay`  | `"default"` | Title tooltip delay: `"default"` for 1500 ms, `"disabled"`, or `{"custom": 500}` for a custom delay in milliseconds. |
+| `title_tooltip_delay`  | `"default"` | Title tooltip delay: `"default"` for 500 ms, `"disabled"`, or `{"custom": 1000}` for a custom delay in milliseconds. |
 | `diagnostic_badges`    | `false`     | Show error and warning count badges next to file names.                                                              |
 | `git_status_indicator` | `false`     | Show Git status indicators next to file names.                                                                       |
 

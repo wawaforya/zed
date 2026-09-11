@@ -938,7 +938,7 @@ pub struct ProjectPanelSettingsContent {
 #[strum_discriminants(derive(strum::VariantArray, strum::VariantNames, strum::FromRepr))]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectPanelTitleTooltipDelay {
-    /// Default is 1500ms.
+    /// Default is 500ms.
     #[default]
     Default,
     /// A custom offset in milliseconds for the tooltip show delay.
