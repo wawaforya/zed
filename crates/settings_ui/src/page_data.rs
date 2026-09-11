@@ -5582,7 +5582,7 @@ fn panels_page() -> SettingsPage {
                                         Some(settings::ProjectPanelTitleTooltipDelay::Custom(
                                             delay,
                                         )) => settings::DelayMs(delay.0),
-                                        _ => settings::DelayMs(1500),
+                                        _ => settings::DelayMs(500),
                                     };
                                     settings::ProjectPanelTitleTooltipDelay::Custom(delay)
                                 }
