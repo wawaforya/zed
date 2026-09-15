@@ -29,6 +29,8 @@ actions!(
         ScrollToTop,
         /// Scrolls to the bottom of the markdown preview.
         ScrollToBottom,
+        /// Toggles a Markdown preview beside the source in the current editor tab.
+        ToggleEmbeddedPreview,
         /// Opens a following markdown preview that syncs with the editor.
         OpenFollowingPreview,
         /// Closes the markdown preview and returns focus to the source editor.
