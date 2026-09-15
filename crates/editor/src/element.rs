@@ -40,14 +40,14 @@ use crate::{
 use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind};
 use collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use feature_flags::{DiffReviewFeatureFlag, FeatureFlagAppExt as _};
-use git::{Oid, blame::BlameEntry, commit::ParsedCommitMessage};
+use git::{Oid, blame::BlameEntry};
 use gpui::{
     Action, Along, AnyElement, App, AppContext, AvailableSpace, Axis as ScrollbarAxis, BorderStyle,
     Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, DispatchPhase, Edges,
     Element, ElementInputHandler, Entity, EntityId, Focusable as _, Font, FontId, FontWeight,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, IsZero,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    ParentElement, Pixels, ScaledPixels, ScrollHandle, ShapedLine, SharedString, Size,
+    ParentElement, Pixels, ScaledPixels, ShapedLine, SharedString, Size,
     StatefulInteractiveElement, Style, Styled, StyledText, TaskExt, TextAlign, TextRun,
     TextStyleRefinement, UnderlineStyle, WeakEntity, Window, WindowBackgroundAppearance, div, fill,
     outline, pattern_slash, point, px, quad, relative, size, solid_background, transparent_black,
@@ -58,7 +58,6 @@ use language::{
     Diagnostic, HighlightedText, IndentGuideSettings, LanguageAwareStyling,
     language_settings::ShowWhitespaceSetting,
 };
-use markdown::Markdown;
 use multi_buffer::{
     Anchor, ExcerptRange, ExpandExcerptDirection, ExpandInfo, MultiBufferOffset, MultiBufferPoint,
     MultiBufferRow, MultiBufferSnapshot, RowInfo, ToOffset,
@@ -2370,72 +2369,26 @@ impl EditorElement {
 
     fn layout_blame_popover(
         &self,
-        editor_snapshot: &EditorSnapshot,
         text_hitbox: &Hitbox,
         line_height: Pixels,
         window: &mut Window,
         cx: &mut App,
     ) {
-        if !self.editor.read(cx).inline_blame_popover.is_some() {
-            return;
-        }
-
-        let Some(blame) = self.editor.read(cx).blame.clone() else {
+        let editor = self.editor.read(cx);
+        let Some(popover) = &editor.inline_blame_popover else {
             return;
         };
-        let cursor_point = self
-            .editor
-            .read(cx)
-            .selections
-            .newest::<language::Point>(&editor_snapshot.display_snapshot)
-            .head();
-
-        let Some((buffer, buffer_point)) = editor_snapshot
-            .buffer_snapshot()
-            .point_to_buffer_point(cursor_point)
-        else {
+        let (Some(blame), Some(workspace)) = (editor.blame.clone(), editor.workspace()) else {
             return;
         };
-
-        let row_info = RowInfo {
-            buffer_id: Some(buffer.remote_id()),
-            buffer_row: Some(buffer_point.row),
-            ..Default::default()
-        };
-
-        let Some((buffer_id, blame_entry)) = blame
-            .update(cx, |blame, cx| blame.blame_for_rows(&[row_info], cx).next())
-            .flatten()
-        else {
-            return;
-        };
-
-        let Some((popover_state, target_point)) = self.editor.read_with(cx, |editor, _| {
-            editor
-                .inline_blame_popover
-                .as_ref()
-                .map(|state| (state.popover_state.clone(), state.position))
-        }) else {
-            return;
-        };
-
-        let workspace = self
-            .editor
-            .read_with(cx, |editor, _| editor.workspace().map(|w| w.downgrade()));
-
-        let maybe_element = workspace.and_then(|workspace| {
-            render_blame_entry_popover(
-                blame_entry,
-                popover_state.scroll_handle,
-                popover_state.commit_message,
-                popover_state.markdown,
-                workspace,
-                &blame,
-                buffer_id,
-                window,
-                cx,
-            )
-        });
+        let target_point = popover.position;
+        let maybe_element = render_blame_entry_popover(
+            popover.popover_state.clone(),
+            workspace.downgrade(),
+            &blame,
+            window,
+            cx,
+        );
 
         if let Some(mut element) = maybe_element {
             let size = element.layout_as_root(AvailableSpace::min_size(), window, cx);
@@ -2454,7 +2407,14 @@ impl EditorElement {
                 - (popover_origin.x + size.width))
                 .min(Pixels::ZERO);
 
-            let origin = point(popover_origin.x + horizontal_offset, popover_origin.y);
+            let viewport = window.viewport_size();
+            let origin = point(
+                (popover_origin.x + horizontal_offset).max(px(4.)),
+                popover_origin
+                    .y
+                    .min((viewport.height - size.height - px(4.)).max(px(4.)))
+                    .max(px(4.)),
+            );
             let popover_bounds = Bounds::new(origin, size);
 
             self.editor.update(cx, |editor, _| {
@@ -7518,32 +7478,29 @@ fn render_inline_blame_entry(
 }
 
 fn render_blame_entry_popover(
-    blame_entry: BlameEntry,
-    scroll_handle: ScrollHandle,
-    commit_message: Option<ParsedCommitMessage>,
-    markdown: Entity<Markdown>,
+    state: crate::git::InlineBlamePopoverState,
     workspace: WeakEntity<Workspace>,
     blame: &Entity<GitBlame>,
-    buffer: BufferId,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    if markdown.read(cx).is_parsing() {
+    if state.markdown.read(cx).is_parsing() {
         return None;
     }
 
     let renderer = cx.global::<GlobalBlameRenderer>().0.clone();
     let blame = blame.read(cx);
-    let repository = blame.repository(cx, buffer)?;
-    let tag_names = blame.tag_names_for_entry(buffer, &blame_entry);
+    let repository = blame.repository(cx, state.buffer)?;
+    let tag_names = blame.tag_names_for_entry(state.buffer, &state.blame_entry);
     renderer.render_blame_entry_popover(
-        blame_entry,
-        scroll_handle,
-        commit_message,
+        state.blame_entry,
+        state.scroll_handle,
+        state.commit_message,
         tag_names,
-        markdown,
+        state.markdown,
         repository,
         workspace,
+        state.diff,
         window,
         cx,
     )
@@ -10152,7 +10109,7 @@ impl Element for EditorElement {
                             cx,
                         );
 
-                        self.layout_blame_popover(&snapshot, &hitbox, line_height, window, cx);
+                        self.layout_blame_popover(&hitbox, line_height, window, cx);
                     }
 
                     let mouse_context_menu = self.layout_mouse_context_menu(
@@ -12994,6 +12951,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_inline_blame_placement(cx: &mut TestAppContext) {
+        use git::commit::ParsedCommitMessage;
+        use gpui::ScrollHandle;
+        use markdown::Markdown;
+
         struct FixedWidthBlameRenderer;
 
         impl BlameRenderer for FixedWidthBlameRenderer {
@@ -13036,6 +12997,7 @@ mod tests {
                 _: Entity<Markdown>,
                 _: Entity<project::git_store::Repository>,
                 _: WeakEntity<Workspace>,
+                _: Entity<crate::BlameDiff>,
                 _: &mut Window,
                 _: &mut App,
             ) -> Option<AnyElement> {
