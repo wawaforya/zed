@@ -10855,6 +10855,7 @@ dependencies = [
  "log",
  "markdown",
  "project",
+ "search",
  "serde_json",
  "settings",
  "theme",
