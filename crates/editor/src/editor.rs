@@ -819,6 +819,10 @@ impl BufferSerialization {
 
 /// Addons allow storing per-editor state in other crates (e.g. Vim)
 pub trait Addon: 'static {
+    fn wrap_editor(&self, editor: AnyElement, _cx: &App) -> AnyElement {
+        editor
+    }
+
     fn extend_key_context(&self, _: &mut KeyContext, _: &App) {}
 
     fn render_buffer_header_controls(
@@ -11343,6 +11347,10 @@ impl Editor {
         Some(gpui::Point::new(source_x, source_y))
     }
 
+    pub fn last_selection_from_search(&self) -> bool {
+        self.last_selection_from_search
+    }
+
     pub fn register_addon<T: Addon>(&mut self, instance: T) {
         if self.mode.is_minimap() {
             return;
@@ -12941,7 +12949,10 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        EditorElement::new(&cx.entity(), self.create_style(cx))
+        let editor = EditorElement::new(&cx.entity(), self.create_style(cx)).into_any_element();
+        self.addons
+            .values()
+            .fold(editor, |editor, addon| addon.wrap_editor(editor, cx))
     }
 }
 

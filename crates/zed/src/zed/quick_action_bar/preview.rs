@@ -55,6 +55,12 @@ impl QuickActionBar {
             ),
         };
 
+        let split_tooltip = if matches!(&preview_target, PreviewTarget::Markdown(_)) {
+            "to toggle preview inside this tab"
+        } else {
+            "to open in a split"
+        };
+
         let alt_click = gpui::Keystroke {
             key: "click".into(),
             modifiers: Modifiers::alt(),
@@ -69,7 +75,7 @@ impl QuickActionBar {
                     tooltip_text,
                     Some(open_action_for_tooltip),
                     format!(
-                        "{} to open in a split",
+                        "{} {split_tooltip}",
                         text_for_keystroke(&alt_click.modifiers, &alt_click.key, cx)
                     ),
                     cx,
@@ -91,7 +97,7 @@ impl QuickActionBar {
                             PreviewTarget::Markdown(editor) => {
                                 let editor = editor.clone();
                                 if open_to_the_side {
-                                    MarkdownPreviewView::open_preview_to_the_side_of_pane(
+                                    MarkdownPreviewView::toggle_embedded_preview(
                                         workspace, editor, pane, window, cx,
                                     );
                                 } else {
@@ -130,5 +136,69 @@ impl QuickActionBar {
             });
 
         Some(button.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workspace::MultiWorkspace;
+
+    #[gpui::test]
+    async fn markdown_preview_button_only_embeds_on_alt_click(cx: &mut gpui::TestAppContext) {
+        let app_state = crate::zed::tests::init_test(cx);
+        cx.update(markdown_preview::init);
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+        let (root, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+        let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+        let editor = workspace
+            .update_in(cx, Editor::new_in_workspace)
+            .await
+            .expect("editor");
+        editor.update_in(cx, |editor, window, cx| {
+            editor
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .expect("buffer")
+                .update(cx, |buffer, cx| {
+                    buffer.set_language(Some(language::markdown_lang()), cx);
+                });
+            editor.set_text("# Markdown", window, cx);
+        });
+        cx.run_until_parked();
+        let click = |modifiers, cx: &mut gpui::VisualTestContext| {
+            cx.refresh().expect("render toolbar");
+            let button = cx.debug_bounds("ICON-Eye").expect("preview button");
+            cx.simulate_click(button.center(), modifiers);
+            cx.run_until_parked();
+        };
+        let width = |cx: &gpui::VisualTestContext| {
+            editor.read_with(cx, |editor, _| {
+                editor.last_bounds().expect("editor bounds").size.width
+            })
+        };
+        let full = width(cx);
+        click(Modifiers::alt(), cx);
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1);
+            assert_eq!(workspace.active_pane().read(cx).items_len(), 1);
+            assert_eq!(workspace.active_item_as::<Editor>(cx), Some(editor.clone()));
+        });
+        assert!((width(cx) - full * 0.5).abs() <= px(1.));
+        click(Modifiers::alt(), cx);
+        assert_eq!(width(cx), full);
+        click(Modifiers::none(), cx);
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1);
+            assert_eq!(workspace.active_pane().read(cx).items_len(), 2);
+            assert!(
+                workspace
+                    .active_item_as::<MarkdownPreviewView>(cx)
+                    .is_some()
+            );
+        });
     }
 }
