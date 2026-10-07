@@ -11,6 +11,49 @@ pub trait SearchActionsRegistrar {
 type SearchBarActionCallback<A> =
     fn(&mut BufferSearchBar, &A, &mut Window, &mut Context<BufferSearchBar>);
 
+type GetSearchBar<T> =
+    for<'a, 'b> fn(&'a T, &'a mut Window, &mut Context<'b, T>) -> Option<Entity<BufferSearchBar>>;
+
+pub struct DivRegistrar<'a, 'b, T: 'static> {
+    div: Option<Div>,
+    cx: &'a mut Context<'b, T>,
+    search_getter: GetSearchBar<T>,
+}
+
+impl<'a, 'b, T: 'static> DivRegistrar<'a, 'b, T> {
+    pub fn new(search_getter: GetSearchBar<T>, cx: &'a mut Context<'b, T>) -> Self {
+        Self {
+            div: Some(gpui::div()),
+            cx,
+            search_getter,
+        }
+    }
+
+    pub fn into_div(self) -> Div {
+        self.div.unwrap_or_else(gpui::div)
+    }
+}
+
+impl<T: 'static> SearchActionsRegistrar for DivRegistrar<'_, '_, T> {
+    fn register_handler<A: Action>(&mut self, callback: impl ActionExecutor<A>) {
+        let getter = self.search_getter;
+        self.div = self.div.take().map(|div| {
+            div.on_action(self.cx.listener(move |this, action, window, cx| {
+                let should_notify = (getter)(this, window, cx).is_some_and(|search_bar| {
+                    search_bar.update(cx, |search_bar, cx| {
+                        callback.execute(search_bar, action, window, cx)
+                    })
+                });
+                if should_notify {
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
+            }))
+        });
+    }
+}
+
 pub struct PaneDivRegistrar {
     div: Option<Div>,
     pane: Entity<Pane>,
