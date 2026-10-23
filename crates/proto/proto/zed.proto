@@ -526,7 +526,12 @@ message Envelope {
     TrashGlobalSkill trash_global_skill = 501;
     ResolveGlobalSkillPath resolve_global_skill_path = 502;
     ResolveGlobalSkillPathResponse resolve_global_skill_path_response = 503;
-    ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504; // current max
+    ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504; // upstream max
+
+    // Keep personal extensions separate from upstream message numbers.
+    ReadTabWorkspaces read_tab_workspaces = 10001;
+    ReadTabWorkspacesResponse read_tab_workspaces_response = 10002;
+    WriteTabWorkspaces write_tab_workspaces = 10003;
   }
 
   reserved 87 to 88;
