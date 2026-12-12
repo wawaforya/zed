@@ -1609,6 +1609,60 @@ async fn test_remote_settings(cx: &mut TestAppContext, server_cx: &mut TestAppCo
 }
 
 #[gpui::test]
+async fn test_remote_project_customization(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            ".zed": {"customization.toml": "[hidden]\nfiles=['secret']"},
+            "secret": "still accessible"
+        }),
+    )
+    .await;
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code"), true, cx)
+        })
+        .await
+        .expect("remote worktree");
+    let id = worktree.read_with(cx, |tree, _| tree.id());
+    cx.run_until_parked();
+    let hidden = |cx: &TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            project
+                .customization(id, cx)
+                .and_then(|config| config.hidden.as_ref())
+                .map(|rules| rules.matches(rel_path("secret"), false))
+        })
+    };
+    assert_eq!(hidden(cx), Some(true));
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((id, rel_path("secret")), cx)
+        })
+        .await
+        .expect("hidden file opens");
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.text()),
+        "still accessible"
+    );
+    let path = Path::new(path!("/code/.zed/customization.toml"));
+    fs.insert_file(path, b"[hidden]\nfiles=['other']".to_vec())
+        .await;
+    cx.run_until_parked();
+    assert_eq!(hidden(cx), Some(false));
+    fs.remove_file(path, Default::default())
+        .await
+        .expect("delete config");
+    cx.run_until_parked();
+    assert_eq!(hidden(cx), None);
+}
+
+#[gpui::test]
 async fn test_remote_local_settings_survive_new_worktree(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,

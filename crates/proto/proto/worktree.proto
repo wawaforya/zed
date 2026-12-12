@@ -196,6 +196,13 @@ enum LocalSettingsKind {
   Debug = 3;
 }
 
+message UpdateProjectCustomization {
+  uint64 project_id = 1;
+  uint64 worktree_id = 2;
+  optional string content = 3;
+  optional string error = 4;
+}
+
 message UpdateUserSettings {
   uint64 project_id = 1;
   string contents = 2;

@@ -1,3 +1,5 @@
+mod custom_hidden;
+pub use custom_hidden::CustomHiddenFilesButton;
 pub mod project_panel_settings;
 mod undo;
 mod utils;
@@ -145,6 +147,8 @@ pub struct ProjectPanel {
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
     scroll_space: ui::ListScrollSpace,
+    custom_hidden: HashMap<WorktreeId, custom_hidden::Visibility>,
+    last_custom_worktree: Option<WorktreeId>,
     // An update loop that keeps incrementing/decrementing scroll offset while there is a dragged entry that's
     // hovered over the start/end of a list.
     hover_scroll_task: Option<Task<()>>,
@@ -427,6 +431,8 @@ actions!(
         ToggleHideGitIgnore,
         /// Toggles visibility of hidden files.
         ToggleHideHidden,
+        /// Toggles file and folder rules from .zed/customization.toml for this session.
+        ToggleCustomHiddenFiles,
         /// Starts a new search in the selected directory.
         NewSearchInDirectory,
         /// Unfolds the selected directory.
@@ -536,6 +542,22 @@ pub fn init(cx: &mut App) {
                         .unwrap_or(false),
                 );
             })
+        });
+
+        workspace.register_action(|workspace, _: &ToggleCustomHiddenFiles, window, cx| {
+            if let Some(panel) = workspace.panel::<ProjectPanel>(cx) {
+                panel.update(cx, |panel, cx| {
+                    if let Some(id) = panel.custom_hidden_target(workspace, window, cx)
+                        && let Some(visibility) = panel.custom_hidden.get_mut(&id)
+                    {
+                        visibility.enabled = !visibility.enabled;
+                        panel.last_custom_worktree = Some(id);
+                        panel.clear_custom_hidden_selection(cx);
+                        panel.update_visible_entries(None, false, false, window, cx);
+                        cx.notify();
+                    }
+                });
+            }
         });
 
         workspace.register_action(|workspace, _: &ToggleHideHidden, _, cx| {
@@ -727,6 +749,21 @@ impl ProjectPanel {
         let project_panel = cx.new(|cx| {
             let focus_handle = cx.focus_handle();
             cx.on_focus(&focus_handle, window, Self::focus_in).detach();
+            cx.on_focus_in(&focus_handle, window, |this, _, cx| {
+                if !this.custom_hidden.is_empty() {
+                    cx.notify();
+                }
+            })
+            .detach();
+            cx.on_focus_out(&focus_handle, window, |this, _, _, cx| {
+                if !this.custom_hidden.is_empty() {
+                    if let Some(selection) = this.selection {
+                        this.last_custom_worktree = Some(selection.worktree_id);
+                    }
+                    cx.notify();
+                }
+            })
+            .detach();
 
             cx.subscribe_in(
                 &git_store,
@@ -749,6 +786,12 @@ impl ProjectPanel {
                 window,
                 |this, project, event, window, cx| match event {
                     project::Event::ActiveEntryChanged(Some(entry_id)) => {
+                        if !this.custom_hidden.is_empty()
+                            && let Some(id) = project.read(cx).worktree_id_for_entry(*entry_id, cx)
+                            && this.custom_hidden.contains_key(&id)
+                        {
+                            this.last_custom_worktree = Some(id);
+                        }
                         if ProjectPanelSettings::get_global(cx).auto_reveal_entries {
                             this.reveal_entry(project.clone(), *entry_id, true, window, cx)
                                 .ok();
@@ -795,7 +838,17 @@ impl ProjectPanel {
                             });
                         }
                     }
+                    project::Event::CustomizationChanged(id) => {
+                        this.refresh_custom_hidden(*id, cx);
+                        this.clear_custom_hidden_selection(cx);
+                        this.update_visible_entries(None, false, false, window, cx);
+                        cx.notify();
+                    }
                     project::Event::WorktreeRemoved(id) => {
+                        this.custom_hidden.remove(id);
+                        if this.last_custom_worktree == Some(*id) {
+                            this.last_custom_worktree = None;
+                        }
                         this.state.expanded_dir_ids.remove(id);
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
@@ -914,6 +967,8 @@ impl ProjectPanel {
                 diagnostic_summary_update: Task::ready(()),
                 scroll_handle,
                 scroll_space: ui::ListScrollSpace::default(),
+                custom_hidden: HashMap::default(),
+                last_custom_worktree: None,
                 mouse_down: false,
                 hover_expand_task: None,
                 previous_drag_position: None,
@@ -938,6 +993,9 @@ impl ProjectPanel {
                     &cx,
                 ),
             };
+            for worktree in project.read(cx).visible_worktrees(cx) {
+                this.refresh_custom_hidden(worktree.read(cx).id(), cx);
+            }
             this.update_visible_entries(None, false, false, window, cx);
 
             this
@@ -1456,7 +1514,10 @@ impl ProjectPanel {
 
         if let Some(parent_path) = entry.path.parent() {
             let snapshot = worktree.snapshot();
-            let mut child_entries = snapshot.child_entries(parent_path);
+            let rules = self.active_hidden_rules(worktree.id());
+            let mut child_entries = snapshot
+                .child_entries(parent_path)
+                .filter(|entry| !custom_hidden::matches(rules, entry));
             if let Some(child) = child_entries.next()
                 && child_entries.next().is_none()
             {
@@ -1470,7 +1531,10 @@ impl ProjectPanel {
         if entry.is_dir() {
             let snapshot = worktree.snapshot();
 
-            let mut child_entries = snapshot.child_entries(&entry.path);
+            let rules = self.active_hidden_rules(worktree.id());
+            let mut child_entries = snapshot
+                .child_entries(&entry.path)
+                .filter(|entry| !custom_hidden::matches(rules, entry));
             if let Some(child) = child_entries.next()
                 && child_entries.next().is_none()
             {
@@ -1725,6 +1789,7 @@ impl ProjectPanel {
         cx: &mut Context<Self>,
     ) {
         let project = self.project.read(cx);
+        let rules = self.active_hidden_rules(worktree_id).cloned();
         let Some((worktree, expanded_dir_ids)) = project
             .worktree_for_id(worktree_id, cx)
             .zip(self.state.expanded_dir_ids.get_mut(&worktree_id))
@@ -1750,7 +1815,10 @@ impl ProjectPanel {
                 continue;
             };
             for child in worktree.child_entries(&current_entry.path) {
-                if !child.is_dir() || (include_ignored_dirs && child.is_ignored) {
+                if !child.is_dir()
+                    || (include_ignored_dirs && child.is_ignored)
+                    || custom_hidden::matches(rules.as_ref(), child)
+                {
                     continue;
                 }
 
@@ -3107,7 +3175,11 @@ impl ProjectPanel {
                         || (!marked_entries_in_worktree.contains(&&SelectedEntry {
                             worktree_id,
                             entry_id: sibling.id,
-                        }) && (!hide_gitignore || !sibling.is_ignored))
+                        }) && (!hide_gitignore || !sibling.is_ignored)
+                            && !custom_hidden::matches(
+                                self.active_hidden_rules(worktree_id),
+                                sibling.entry,
+                            ))
                 })
                 .map(|entry| entry.to_owned())
                 .collect();
@@ -3155,9 +3227,12 @@ impl ProjectPanel {
 
             let snapshot = worktree.snapshot();
             let mut parent_path = entry.path.parent();
+            let rules = self.active_hidden_rules(worktree.id()).cloned();
             while let Some(path) = parent_path {
                 if let Some(parent_entry) = worktree.entry_for_path(path) {
-                    let mut children_iter = snapshot.child_entries(path);
+                    let mut children_iter = snapshot
+                        .child_entries(path)
+                        .filter(|child| !custom_hidden::matches(rules.as_ref(), child));
 
                     if children_iter.by_ref().take(2).count() > 1 {
                         break;
@@ -3181,8 +3256,11 @@ impl ProjectPanel {
 
             let snapshot = worktree.snapshot();
             let mut path = &*entry.path;
+            let rules = self.active_hidden_rules(worktree.id()).cloned();
             loop {
-                let mut child_entries_iter = snapshot.child_entries(path);
+                let mut child_entries_iter = snapshot
+                    .child_entries(path)
+                    .filter(|child| !custom_hidden::matches(rules.as_ref(), child));
                 if let Some(child) = child_entries_iter.next() {
                     if child_entries_iter.next().is_none() && child.is_dir() {
                         self.state.unfolded_dir_ids.remove(&child.id);
@@ -4648,7 +4726,11 @@ impl ProjectPanel {
             .visible_worktrees(cx)
             .map(|worktree| {
                 let worktree = worktree.read(cx);
-                (worktree.snapshot(), worktree.is_local())
+                (
+                    worktree.snapshot(),
+                    worktree.is_local(),
+                    self.active_hidden_rules(worktree.id()).cloned(),
+                )
             })
             .collect();
         let hide_root = settings.hide_root && visible_worktrees.len() == 1;
@@ -4657,8 +4739,9 @@ impl ProjectPanel {
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
             let new_state = cx
                 .background_spawn(async move {
-                    for (worktree_snapshot, is_local) in visible_worktrees {
+                    for (worktree_snapshot, is_local, rules) in visible_worktrees {
                         let worktree_id = worktree_snapshot.id();
+                        let hidden = |entry: &Entry| custom_hidden::matches(rules.as_ref(), entry);
 
                         let mut new_entry_parent_id = None;
                         let mut new_entry_kind = EntryKind::Dir;
@@ -4680,6 +4763,10 @@ impl ProjectPanel {
                         let mut auto_folded_ancestors = vec![];
                         let worktree_abs_path = worktree_snapshot.abs_path();
                         while let Some(entry) = entry_iter.entry() {
+                            if hidden(entry.entry) {
+                                entry_iter.advance_to_sibling();
+                                continue;
+                            }
                             if hide_root && Some(entry.entry) == worktree_snapshot.root_entry() {
                                 if new_entry_parent_id == Some(entry.id) {
                                     visible_worktree_entries.push(Self::create_new_git_entry(
@@ -4697,8 +4784,9 @@ impl ProjectPanel {
                                 if !new_state.is_unfolded(&entry.id)
                                     && let Some(root_path) = worktree_snapshot.root_entry()
                                 {
-                                    let mut child_entries =
-                                        worktree_snapshot.child_entries(&entry.path);
+                                    let mut child_entries = worktree_snapshot
+                                        .child_entries(&entry.path)
+                                        .filter(|child| !hidden(child));
                                     if let Some(child) = child_entries.next()
                                         && entry.path != root_path.path
                                         && child_entries.next().is_none()
@@ -4760,15 +4848,22 @@ impl ProjectPanel {
                                 false
                             };
                             if is_entry_shown(&entry, hide_gitignore, hide_hidden) {
-                                // A remote host sends a directory it has not loaded yet as `Dir`,
-                                // so only a local one counts.
-                                let is_loaded = is_local && entry.kind == EntryKind::Dir;
+                                // A remote directory can arrive as `Dir` before its children.
+                                // Only infer emptiness from filtering if we received children.
+                                let is_loaded = entry.kind == EntryKind::Dir
+                                    && (is_local
+                                        || (rules.is_some()
+                                            && worktree_snapshot
+                                                .child_entries(&entry.path)
+                                                .next()
+                                                .is_some()));
                                 // A missing chevron reads as "empty", so a directory keeps it until
                                 // it is loaded.
                                 if is_loaded
                                     && !precedes_new_entry
                                     && !worktree_snapshot.child_entries(&entry.path).any(|child| {
-                                        is_entry_shown(child, hide_gitignore, hide_hidden)
+                                        !hidden(child)
+                                            && is_entry_shown(child, hide_gitignore, hide_hidden)
                                     })
                                 {
                                     new_state.empty_dir_ids.insert(entry.id);
@@ -4919,6 +5014,7 @@ impl ProjectPanel {
                         entry_id,
                     });
                 }
+                this.clear_custom_hidden_selection(cx);
                 let elapsed = now.elapsed();
                 if this.last_reported_update.elapsed() > Duration::from_secs(3600) {
                     telemetry::event!(
@@ -5814,6 +5910,12 @@ impl ProjectPanel {
             .read(cx)
             .display_repo_snapshots(cx);
 
+        let predicate = |entry: GitEntryRef, id| {
+            predicate(entry, id)
+                && self
+                    .active_hidden_rules(id)
+                    .is_none_or(|rules| !rules.hides(&entry.path, entry.is_dir()))
+        };
         let mut last_found: Option<SelectedEntry> = None;
 
         if let Some(start) = start {
@@ -7325,6 +7427,20 @@ impl ProjectPanel {
             .context("can't reveal a non-existent entry in the project panel")?;
         let worktree = worktree.read(cx);
         let worktree_id = worktree.id();
+        let custom_hidden = self.active_hidden_rules(worktree_id).is_some_and(|rules| {
+            worktree
+                .entry_for_id(entry_id)
+                .is_some_and(|entry| rules.hides(&entry.path, entry.is_dir()))
+        });
+        if custom_hidden {
+            if skip_ignored {
+                return Ok(());
+            }
+            if let Some(visibility) = self.custom_hidden.get_mut(&worktree_id) {
+                visibility.enabled = false;
+                self.last_custom_worktree = Some(worktree_id);
+            }
+        }
         let is_ignored = worktree
             .entry_for_id(entry_id)
             .is_none_or(|entry| entry.is_ignored && !entry.is_always_included);
@@ -7352,7 +7468,7 @@ impl ProjectPanel {
             .and_then(|ws| ws.read(cx).active_item(cx))
             .map(|item| item.act_as_type(TypeId::of::<FileDiffView>(), cx).is_some())
             .unwrap_or(false);
-        if is_active_item_file_diff_view {
+        if !custom_hidden && is_active_item_file_diff_view {
             return Ok(());
         }
 
