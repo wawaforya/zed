@@ -1,5 +1,8 @@
 pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitView};
-use crate::{commit_tooltip::CommitAvatar, commit_view::CommitView, git_status_icon};
+use crate::{
+    commit_tooltip::CommitAvatar, commit_view::CommitView, git_graph_next_search::DiffSearch,
+    git_status_icon,
+};
 use collections::{BTreeMap, HashMap, IndexSet};
 use editor::Editor;
 use file_icons::FileIcons;
@@ -1615,6 +1618,7 @@ pub struct GitGraphNext {
     selected_commit_diff: Option<CommitDiff>,
     selected_commit_view: Option<Entity<crate::git_graph_next_diff::GitGraphNextDiff>>,
     diff_view: Option<Entity<crate::git_graph_next_diff::GitGraphNextDiff>>,
+    diff_search: Option<Entity<DiffSearch>>,
     pending_commit_view: Option<(Option<Oid>, Oid, CommitDiff)>,
     selected_changed_file: Option<RepoPath>,
     pending_reveal_changed_file: Cell<bool>,
@@ -1918,6 +1922,16 @@ impl GitGraphNext {
             diff_view
         });
 
+        let diff_search = diff_view.as_ref().map(|view| {
+            let editor = view.read(cx).editor();
+            let search = cx.new(|cx| DiffSearch::new(editor, window, cx));
+            cx.on_focus(&search.focus_handle(cx), window, |this, _, _| {
+                this.last_focused_region = GitGraphNextFocus::Diff;
+            })
+            .detach();
+            search
+        });
+
         let mut this = GitGraphNext {
             focus_handle,
             last_focused_region: GitGraphNextFocus::Graph,
@@ -1950,6 +1964,7 @@ impl GitGraphNext {
             selected_commit_diff: None,
             selected_commit_view: None,
             diff_view,
+            diff_search,
             pending_commit_view: None,
             selected_changed_file: None,
             pending_reveal_changed_file: Cell::new(false),
@@ -2324,6 +2339,13 @@ impl GitGraphNext {
     }
 
     fn diff_is_focused(&self, window: &Window, cx: &App) -> bool {
+        if self
+            .diff_search
+            .as_ref()
+            .is_some_and(|search| search.focus_handle(cx).is_focused(window))
+        {
+            return true;
+        }
         self.diff_view.as_ref().is_some_and(|view| {
             let editor = view.read(cx).editor();
             let editor = editor.read(cx);
@@ -5153,7 +5175,7 @@ impl GitGraphNext {
             .into_any_element()
     }
 
-    fn render_commit_diff_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_commit_diff_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let error = self.selected_commit_diff_error.clone().or_else(|| {
             self.selected_commit_view
                 .as_ref()
@@ -5172,6 +5194,12 @@ impl GitGraphNext {
                 .iter()
                 .find(|entry| &entry.repo_path == path)
                 .cloned()
+        });
+        let search = self.diff_search.as_ref().filter(|_| {
+            editor.is_some()
+                && selected_file
+                    .as_ref()
+                    .is_some_and(|file| file.diff_stats.is_some())
         });
         let can_open_file = selected_file
             .as_ref()
@@ -5202,6 +5230,7 @@ impl GitGraphNext {
         };
 
         v_flex()
+            .when_some(search, |panel, search| DiffSearch::bind(panel, search, window))
             .min_w_0()
             .min_h_0()
             .h_full()
@@ -5226,11 +5255,23 @@ impl GitGraphNext {
                             .debug_selector(|| "git-graph-diff-path".into())
                             .child(selected_file_heading),
                     )
+                    .children(search.cloned())
                     .child(
                         h_flex()
-                            .flex_none()
+                            .flex_1()
+                            .min_w_64()
+                            .justify_end()
                             .debug_selector(|| "git-graph-diff-actions".into())
                             .gap_1()
+                            .child(
+                                IconButton::new("git-graph-find-in-diff", IconName::MagnifyingGlass)
+                                    .icon_size(IconSize::Small)
+                                    .disabled(search.is_none())
+                                    .tooltip(Tooltip::text("Search in File"))
+                                    .when_some(search, |button, search| {
+                                        button.on_click(window.listener_for(search, |search, _, window, cx| search.open(window, cx)))
+                                    }),
+                            )
                             .child(
                                 IconButton::new("git-graph-toggle-diff-excerpts", excerpt_icon)
                                     .icon_size(IconSize::Small)
@@ -5380,7 +5421,7 @@ impl GitGraphNext {
             }))
             .child(self.render_commit_detail_panel(window, cx))
             .child(self.render_detail_content_resize_handle(cx))
-            .child(self.render_commit_diff_panel(cx))
+            .child(self.render_commit_diff_panel(window, cx))
             .into_any_element()
     }
 
@@ -7056,6 +7097,8 @@ mod tests {
             editor::init(cx);
             crate::init(cx);
             tab_switcher::init(cx);
+            search::buffer_search::init(cx);
+            vim::init(cx);
         });
         let fs = fs::FakeFs::new(cx.executor());
         let root = std::path::Path::new(util::path!("/project"));
@@ -7121,6 +7164,272 @@ mod tests {
         });
         cx.run_until_parked();
         (graph, workspace, commits, cx)
+    }
+
+    #[gpui::test]
+    async fn diff_search_is_local_and_tracks_visible_content(cx: &mut gpui::TestAppContext) {
+        use gpui::Focusable as _;
+        use workspace::searchable::SearchableItem as _;
+
+        let (graph, workspace, _, cx) = graph_with_commits(cx).await;
+        let pane_bar = workspace.update_in(cx, |workspace, window, cx| {
+            let bar =
+                gpui::AppContext::new(cx, |cx| search::BufferSearchBar::new(None, window, cx));
+            workspace
+                .active_pane()
+                .read(cx)
+                .toolbar()
+                .clone()
+                .update(cx, |toolbar, cx| {
+                    toolbar.add_item(bar.clone(), window, cx);
+                });
+            bar
+        });
+        let context = "context\n".repeat(30);
+        let first = git::repository::repo_path("first.rs");
+        let second = git::repository::repo_path("second.rs");
+        let (search, editor) = graph.update_in(cx, |graph, window, cx| {
+            graph.select_entry(0, gpui::ScrollStrategy::Nearest, cx);
+            graph._commit_diff_task = None;
+            let files = vec![
+                project::git_store::CommitFile {
+                    path: first.clone(),
+                    old_text: Some(format!("outside\n{context}oldneedle\n")),
+                    new_text: Some(format!("outside\n{context}Needle needle newneedle\n")),
+                    is_binary: false,
+                },
+                project::git_store::CommitFile {
+                    path: second.clone(),
+                    old_text: Some("before\n".into()),
+                    new_text: Some("second\nsecond\n".into()),
+                    is_binary: false,
+                },
+            ];
+            graph.selected_commit_files = files
+                .iter()
+                .map(|file| super::ChangedFileEntry::from_commit_file(file, cx))
+                .collect();
+            graph.selected_commit_diff = Some(project::git_store::CommitDiff {
+                files,
+                is_shallow_boundary: false,
+                history_path: None,
+            });
+            graph.select_changed_file(first.clone(), window, cx);
+            graph.initialize_pending_commit_view(window, cx);
+            (
+                graph.diff_search.clone().expect("search"),
+                graph.diff_view.as_ref().expect("diff").read(cx).editor(),
+            )
+        });
+        cx.run_until_parked();
+        let focus_side = |left: bool, cx: &mut gpui::VisualTestContext| {
+            editor.update_in(cx, |editor, window, cx| {
+                let side = if left {
+                    editor.lhs_editor().expect("split")
+                } else {
+                    editor.rhs_editor()
+                };
+                side.focus_handle(cx).focus(window, cx);
+            });
+            cx.refresh()
+                .expect("deliver focus to the selected diff side");
+            cx.run_until_parked();
+        };
+        let results = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            search.read_with(cx, |search, _| search.results())
+        };
+        let input = |text: &str, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| assert!(search.focus_handle(cx).is_focused(window)));
+            cx.dispatch_action(editor::actions::SelectAll);
+            cx.simulate_input(text);
+            cx.run_until_parked();
+        };
+        editor.update_in(cx, |editor, window, cx| {
+            if editor.is_split() {
+                editor.toggle_split(&editor::ToggleSplitDiff, window, cx);
+            }
+        });
+        cx.update(|_, cx| {
+            cx.bind_keys(
+                settings::KeymapFile::load_asset_allow_partial_failure(
+                    "keymaps/default-windows.json",
+                    cx,
+                )
+                .expect("default bindings"),
+            );
+        });
+        focus_side(false, cx);
+        cx.simulate_keystrokes("ctrl-f");
+        input("needle", cx);
+        let initial = results(cx).0.expect("match near cursor");
+        assert_eq!(results(cx).1, 4);
+        cx.refresh().expect("inline search");
+        let bar = cx
+            .debug_bounds("git-graph-diff-search")
+            .expect("search bar");
+        let header = cx.debug_bounds("git-graph-diff-header").expect("header");
+        assert_eq!(bar.size.width, gpui::px(480.));
+        assert!((bar.center().x - header.center().x).abs() <= gpui::px(1.));
+        assert!(
+            cx.debug_bounds("git-graph-diff-path")
+                .expect("path")
+                .right()
+                < bar.left()
+        );
+        assert!(
+            bar.right()
+                < cx.debug_bounds("git-graph-diff-actions")
+                    .expect("actions")
+                    .left()
+        );
+        assert!(cx.debug_bounds("pane-toolbar").is_none());
+        cx.simulate_keystrokes("enter");
+        assert_eq!(results(cx), (Some((initial + 1) % 4), 4, false));
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(results(cx), (Some(initial), 4, false));
+        cx.simulate_keystrokes("alt-w");
+        assert_eq!(results(cx).1, 2);
+        cx.simulate_keystrokes("alt-c");
+        assert_eq!(results(cx).1, 1);
+        graph.read_with(cx, |graph, cx| {
+            assert!(!graph.search_state.case_sensitive);
+            assert!(graph.search_state.editor.read(cx).text(cx).is_empty());
+            assert_eq!(graph.selected_entry_idx, Some(0));
+        });
+        cx.simulate_keystrokes("alt-w alt-c alt-r");
+        input("[", cx);
+        assert_eq!(results(cx), (None, 0, true));
+        input("(old|new)needle", cx);
+        assert_eq!(results(cx).1, 2);
+        cx.simulate_keystrokes("alt-r");
+        input("e", cx);
+        let (_, total, _) = results(cx);
+        assert!(total > 1);
+        let mut visited = collections::HashSet::default();
+        for _ in 0..total {
+            assert!(visited.insert(results(cx).0.expect("active match")));
+            cx.simulate_keystrokes("enter");
+        }
+        input("outside", cx);
+        assert_eq!(results(cx).1, 0);
+        for count in [1, 0] {
+            graph.update(cx, |graph, cx| graph.toggle_showing_all_diff_lines(cx));
+            assert_eq!(results(cx).1, count);
+        }
+        input("oldneedle", cx);
+        assert_eq!(results(cx).1, 1);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.toggle_split(&editor::ToggleSplitDiff, window, cx)
+        });
+        cx.refresh()
+            .expect("render both sides before focusing the left editor");
+        assert_eq!(results(cx).1, 0);
+        focus_side(true, cx);
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(Some(editor.focused_editor()), editor.lhs_editor());
+            assert!(
+                editor
+                    .focused_editor()
+                    .read(cx)
+                    .text(cx)
+                    .contains("oldneedle")
+            );
+        });
+        assert_eq!(results(cx).1, 1);
+        focus_side(false, cx);
+        assert_eq!(results(cx).1, 0);
+        cx.simulate_keystrokes("ctrl-f");
+        input("second", cx);
+        graph.update_in(cx, |graph, window, cx| {
+            for path in [second.clone(), first, second] {
+                graph.select_changed_file(path, window, cx);
+                graph.initialize_pending_commit_view(window, cx);
+            }
+        });
+        assert_eq!(results(cx).1, 2);
+        cx.simulate_keystrokes("escape");
+        cx.refresh().expect("dismiss search");
+        assert!(cx.debug_bounds("git-graph-diff-search").is_none());
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        editor.update_in(cx, |editor, window, cx| {
+            for side in std::iter::once(editor.rhs_editor()).chain(editor.lhs_editor()) {
+                assert!(side.update(cx, |editor, cx| editor.get_matches(window, cx).0.is_empty()));
+            }
+        });
+        let button = cx
+            .debug_bounds("ICON-MagnifyingGlass")
+            .expect("search button");
+        cx.simulate_click(button.center(), Default::default());
+        input("second", cx);
+        assert_eq!(results(cx).1, 2);
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        let before_next = results(cx).0;
+        cx.simulate_keystrokes("f3");
+        assert_ne!(results(cx).0, before_next);
+        cx.simulate_keystrokes("shift-f3");
+        assert_eq!(results(cx).0, before_next);
+        cx.simulate_keystrokes("ctrl-f escape");
+        cx.update(|_, cx| {
+            gpui::BorrowAppContext::update_global(cx, |store: &mut settings::SettingsStore, cx| {
+                store.update_user_settings(cx, |settings| settings.vim_mode = Some(true));
+            });
+            cx.bind_keys(
+                settings::KeymapFile::load_asset_allow_partial_failure("keymaps/vim.json", cx)
+                    .expect("vim bindings"),
+            );
+        });
+        cx.run_until_parked();
+        focus_side(false, cx);
+        cx.simulate_keystrokes("/");
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(search.focus_handle(cx).is_focused(window)));
+        cx.simulate_keystrokes("j k");
+        assert_eq!(results(cx).1, 0);
+        input("second", cx);
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        let current = results(cx).0;
+        cx.simulate_keystrokes("n");
+        assert_ne!(results(cx).0, current);
+        cx.simulate_keystrokes("shift-n");
+        assert_eq!(results(cx).0, current);
+        cx.simulate_keystrokes("? enter");
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        assert_ne!(results(cx).0, current);
+        cx.update(|_, cx| {
+            gpui::BorrowAppContext::update_global(cx, |store: &mut settings::SettingsStore, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.vim_mode = Some(false);
+                    settings.helix_mode = Some(true);
+                });
+            });
+        });
+        focus_side(false, cx);
+        cx.simulate_keystrokes("/");
+        input("second", cx);
+        cx.simulate_keystrokes("enter");
+        let current = results(cx).0.expect("Helix search");
+        cx.simulate_keystrokes("n");
+        assert_ne!(results(cx).0, Some(current));
+        cx.simulate_keystrokes("shift-n");
+        assert_eq!(results(cx).0, Some(current));
+        pane_bar.read_with(cx, |bar, cx| {
+            assert!(bar.is_dismissed());
+            assert!(bar.query(cx).is_empty());
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            let other = gpui::AppContext::new(cx, |cx| editor::Editor::single_line(window, cx));
+            workspace.add_item_to_active_pane(Box::new(other), None, true, window, cx);
+        });
+        cx.dispatch_action(zed_actions::buffer_search::Deploy::find());
+        cx.simulate_input("standalone");
+        pane_bar.read_with(cx, |bar, cx| {
+            assert!(!bar.is_dismissed());
+            assert_eq!(bar.query(cx), "standalone");
+        });
+        assert_eq!(results(cx).1, 2);
     }
 
     #[gpui::test]
