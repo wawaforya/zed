@@ -957,6 +957,8 @@
     "show_diagnostics": "all",
     // Whether to stick parent directories at top of the project panel.
     "sticky_scroll": true,
+    // Allow scrolling past the last file: off, half_page, or one_page.
+    "scroll_beyond_last_file": "half_page",
     // Settings related to indent guides in the project panel.
     "indent_guides": {
       // When to show indent guides in the project panel.
@@ -1174,6 +1176,8 @@
     // Choices: project_diff, file_diff, view_file
     // Default: file_diff
     "entry_primary_click_action": "file_diff",
+    // Allow scrolling past the last changed file: off, half_page, or one_page.
+    "scroll_beyond_last_file": "half_page",
     // Whether the commit message editor is shown in the git panel by default.
     //
     // Choices: expanded, collapsed
