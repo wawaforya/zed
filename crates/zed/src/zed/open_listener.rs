@@ -485,6 +485,12 @@ pub async fn open_paths_with_positions(
         .map(|path_with_position| path_with_position.path.clone())
         .collect::<Vec<_>>();
 
+    let mut open_options = open_options;
+    if open_options.workspace_matching == workspace::WorkspaceMatching::MatchFileProject
+        && (open_options.open_in_dev_container || !diff_paths.is_empty())
+    {
+        open_options.workspace_matching = workspace::WorkspaceMatching::MatchExact;
+    }
     let OpenResult {
         window: multi_workspace,
         opened_items: mut items,
@@ -665,9 +671,7 @@ pub async fn handle_cli_request(
                 }
             }
 
-            if open_behavior == cli::OpenBehavior::Default {
-                open_behavior = cx.update(|cx| open_behavior_for_default_setting(cx));
-            }
+            let open_behavior = cx.update(|cx| effective_cli_open_behavior(open_behavior, cx));
 
             cx.update(|cx| cx.activate(true));
 
@@ -808,13 +812,15 @@ pub(crate) fn open_options_for_request(
     location: &SerializedWorkspaceLocation,
     cx: &App,
 ) -> workspace::OpenOptions {
-    let open_behavior = open_behavior.unwrap_or_else(|| {
-        match workspace::WorkspaceSettings::get_global(cx).default_open_behavior {
-            settings::DefaultOpenBehavior::ExistingWindow => cli::OpenBehavior::ExistingWindow,
-            settings::DefaultOpenBehavior::NewWindow => cli::OpenBehavior::PreferNewWindow,
+    if let Some(behavior) = open_behavior {
+        return open_options_for_behavior(behavior, location, cx);
+    }
+    match workspace::WorkspaceSettings::get_global(cx).default_open_behavior {
+        settings::DefaultOpenBehavior::ExistingWindow => workspace::OpenOptions::default(),
+        settings::DefaultOpenBehavior::NewWindow => {
+            open_options_for_behavior(cli::OpenBehavior::PreferNewWindow, location, cx)
         }
-    });
-    open_options_for_behavior(open_behavior, location, cx)
+    }
 }
 
 pub(crate) fn open_options_for_behavior(
@@ -822,11 +828,7 @@ pub(crate) fn open_options_for_behavior(
     location: &SerializedWorkspaceLocation,
     cx: &App,
 ) -> workspace::OpenOptions {
-    let open_behavior = if open_behavior == cli::OpenBehavior::Default {
-        open_behavior_for_default_setting(cx)
-    } else {
-        open_behavior
-    };
+    let open_behavior = effective_cli_open_behavior(open_behavior, cx);
 
     // If reuse flag is passed, open a new workspace in an existing window.
     let requesting_window = if open_behavior == cli::OpenBehavior::Reuse {
@@ -841,6 +843,7 @@ pub(crate) fn open_options_for_behavior(
             }
             cli::OpenBehavior::PreferNewWindow => workspace::WorkspaceMatching::MatchSubpaths,
             cli::OpenBehavior::Add => workspace::WorkspaceMatching::MatchSubdirectory,
+            cli::OpenBehavior::ExistingWindow => workspace::WorkspaceMatching::MatchFileProject,
             _ => workspace::WorkspaceMatching::MatchExact,
         },
         add_dirs_to_sidebar: match open_behavior {
@@ -852,7 +855,13 @@ pub(crate) fn open_options_for_behavior(
     }
 }
 
-fn open_behavior_for_default_setting(cx: &App) -> cli::OpenBehavior {
+pub(crate) fn effective_cli_open_behavior(
+    behavior: cli::OpenBehavior,
+    cx: &App,
+) -> cli::OpenBehavior {
+    if behavior != cli::OpenBehavior::Default {
+        return behavior;
+    }
     match workspace::WorkspaceSettings::get_global(cx).cli_default_open_behavior {
         settings::CliDefaultOpenBehavior::ExistingWindow => cli::OpenBehavior::ExistingWindow,
         settings::CliDefaultOpenBehavior::NewWindow => cli::OpenBehavior::PreferNewWindow,
@@ -1542,6 +1551,38 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.to_string(), expected, "{urls:?}");
         }
+    }
+
+    #[gpui::test]
+    fn test_cli_file_project_only_for_existing_window(cx: &mut TestAppContext) {
+        use cli::OpenBehavior;
+        use workspace::WorkspaceMatching;
+
+        let _app_state = init_test(cx);
+        cx.update(|cx| {
+            for (behavior, matching) in [
+                (OpenBehavior::Default, WorkspaceMatching::MatchFileProject),
+                (
+                    OpenBehavior::ExistingWindow,
+                    WorkspaceMatching::MatchFileProject,
+                ),
+                (OpenBehavior::AlwaysNew, WorkspaceMatching::None),
+                (OpenBehavior::Reuse, WorkspaceMatching::None),
+                (OpenBehavior::Classic, WorkspaceMatching::MatchExact),
+                (OpenBehavior::Add, WorkspaceMatching::MatchSubdirectory),
+                (
+                    OpenBehavior::PreferNewWindow,
+                    WorkspaceMatching::MatchSubpaths,
+                ),
+            ] {
+                let options = open_options_for_request(
+                    Some(behavior),
+                    &SerializedWorkspaceLocation::Local,
+                    cx,
+                );
+                assert_eq!(options.workspace_matching, matching);
+            }
+        });
     }
 
     #[gpui::test]
