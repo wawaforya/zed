@@ -9068,6 +9068,136 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_cli_file_project_restores_recent_roots_and_tabs(cx: &mut TestAppContext) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "project": { "nested": { "file.txt": "one\ntwo" } },
+                    "second": {}, "other": {}
+                }),
+            )
+            .await;
+        let roots = vec![
+            PathBuf::from(path!("/second")),
+            PathBuf::from(path!("/project/nested")),
+        ];
+        let window = open_test_workspace_paths(roots.clone(), app_state.clone(), cx)
+            .await
+            .window;
+        add_unsaved_buffer(window, "draft", cx).await;
+        open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        restart_startup_test_session(&app_state, cx).await;
+        open_test_workspace_paths(vec![PathBuf::from(path!("/other"))], app_state.clone(), cx)
+            .await;
+        restart_startup_test_session(&app_state, cx).await;
+
+        let (request, _cli) = cli_request(
+            &[&format!("{}:2:2", path!("/project/nested/file.txt"))],
+            cli::OpenBehavior::ExistingWindow,
+        );
+        open_on_startup(request, &app_state, cx).await;
+        assert_eq!(
+            startup_windows(cx),
+            vec![
+                other_window(),
+                (
+                    roots.clone(),
+                    vec![("draft".into(), true), ("one\ntwo".into(), false)]
+                )
+            ]
+        );
+        assert_eq!(active_window_roots(cx), roots);
+        let active = cx
+            .read(|cx| cx.active_window())
+            .unwrap()
+            .downcast::<MultiWorkspace>()
+            .unwrap();
+        active
+            .update(cx, |multi_workspace, _, cx| {
+                multi_workspace
+                    .active_item_as::<Editor>(cx)
+                    .unwrap()
+                    .update(cx, |editor, cx| {
+                        let point = editor
+                            .selections
+                            .newest_adjusted(&editor.display_snapshot(cx))
+                            .head();
+                        assert_eq!((point.row, point.column), (1, 1));
+                    });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_cli_file_project_reuses_ignored_files_but_not_directories(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        app_state.fs.as_fake().insert_tree(path!("/"), json!({
+            "project": { ".git": {}, ".gitignore": ".env\nlogs/\n", ".env": "env", "logs": { "nested": { "a.log": "log" } } },
+            "other": {}
+        })).await;
+        let project = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let other =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/other"))], app_state.clone(), cx)
+                .await;
+        for file in [path!("/project/.env"), path!("/project/logs/nested/a.log")] {
+            other
+                .window
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            let (request, _cli) = cli_request(&[file], cli::OpenBehavior::Default);
+            cx.update(|cx| crate::handle_open_request(request, app_state.clone(), cx));
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read(|cx| cx.active_window()),
+                Some(project.window.into())
+            );
+        }
+        assert_eq!(
+            startup_windows(cx),
+            vec![
+                other_window(),
+                project_window_with(&[("env", false), ("log", false)])
+            ]
+        );
+        let (request, _cli) = cli_request(
+            &[path!("/project/logs/nested")],
+            cli::OpenBehavior::ExistingWindow,
+        );
+        cx.update(|cx| crate::handle_open_request(request, app_state.clone(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            active_window_roots(cx),
+            vec![PathBuf::from(path!("/project/logs/nested"))]
+        );
+        let (request, _cli) = cli_request(
+            &[path!("/project/logs/nested/a.log")],
+            cli::OpenBehavior::ExistingWindow,
+        );
+        cx.update(|cx| crate::handle_open_request(request, app_state, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            active_window_roots(cx),
+            vec![PathBuf::from(path!("/project/logs/nested"))]
+        );
+    }
+
+    #[gpui::test]
     async fn test_startup_file_request_opens_in_its_restored_project(cx: &mut TestAppContext) {
         let app_state = save_project_and_other_session(cx).await;
         let (request, _cli) =
@@ -9775,7 +9905,13 @@ mod tests {
         .await;
         cx.run_until_parked();
 
-        assert_eq!(startup_windows(cx), vec![project_file_window()]);
+        assert_eq!(
+            startup_windows(cx),
+            vec![project_window_with(&[
+                ("project draft", true),
+                ("project file", false)
+            ])]
+        );
     }
 
     #[gpui::test]
@@ -10508,7 +10644,25 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_startup_file_request_from_a_terminal_opens_in_its_own_window_with_its_environment(
+    async fn test_cli_file_project_does_not_affect_classic_or_new(cx: &mut TestAppContext) {
+        for behavior in [cli::OpenBehavior::Classic, cli::OpenBehavior::AlwaysNew] {
+            let app_state = save_project_and_other_session(cx).await;
+            let (request, _cli) = cli_request(&[path!("/project/file.txt")], behavior);
+            open_on_startup(request, &app_state, cx).await;
+            assert_eq!(
+                startup_windows(cx),
+                vec![
+                    other_window(),
+                    project_window_with(&[("project draft", true)]),
+                    project_file_window()
+                ]
+            );
+            restart_startup_test_session(&app_state, cx).await;
+        }
+    }
+
+    #[gpui::test]
+    async fn test_startup_file_request_from_a_terminal_restores_its_project_with_its_environment(
         cx: &mut TestAppContext,
     ) {
         let app_state = save_project_and_other_session(cx).await;
@@ -10520,18 +10674,16 @@ mod tests {
             startup_windows(cx),
             vec![
                 other_window(),
-                project_window_with(&[("project draft", true)]),
-                project_file_window(),
+                project_window_with(&[("project draft", true), ("project file", false)]),
             ]
         );
         assert_eq!(
-            cli_environment_of(path!("/project/file.txt"), cx),
+            cli_environment_of(path!("/project"), cx),
             Some("cli".to_owned())
         );
-        assert_eq!(cli_environment_of(path!("/project"), cx), None);
         assert_eq!(
             active_window_roots(cx),
-            vec![PathBuf::from(path!("/project/file.txt"))]
+            vec![PathBuf::from(path!("/project"))]
         );
     }
 

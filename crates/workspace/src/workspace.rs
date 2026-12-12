@@ -96,7 +96,10 @@ pub use persistence::{
     },
     read_serialized_multi_workspaces,
 };
-use persistence::{SerializedWindowBounds, model::SerializedWorkspace};
+use persistence::{
+    SerializedWindowBounds,
+    model::{RemoteConnectionId, SerializedWorkspace},
+};
 use postage::stream::Stream;
 use project::{
     DirectoryLister, PathChange, Project, ProjectEntryId, ProjectHost, ProjectPath, ResolvedPath,
@@ -11679,10 +11682,41 @@ fn paths_for_candidate<'a>(
         .collect()
 }
 
+fn file_project_depth(
+    files: &[impl AsRef<Path>],
+    roots: &[impl AsRef<Path>],
+    style: PathStyle,
+) -> Option<usize> {
+    // A batch must fit in one project. An exact match is a standalone file, not a parent.
+    let mut depth = None;
+    for file in files {
+        let parent = style.parent(file.as_ref())?;
+        let deepest = roots
+            .iter()
+            .filter(|root| style.starts_with(parent, root))
+            .map(|root| {
+                std::iter::successors(Some(root.as_ref()), |path| style.parent(path)).count()
+            })
+            .max()?;
+        depth = Some(depth.unwrap_or(0).max(deepest));
+    }
+    depth
+}
+
 pub fn find_existing_workspace(
     abs_paths: &[impl AsRef<Path>],
     open_options: &OpenOptions,
     host: &ProjectHost<'_>,
+    cx: &mut AsyncApp,
+) -> Option<WorkspaceOpenTarget> {
+    find_workspace_target(abs_paths, open_options, host, false, cx)
+}
+
+fn find_workspace_target(
+    abs_paths: &[impl AsRef<Path>],
+    open_options: &OpenOptions,
+    host: &ProjectHost<'_>,
+    match_by_root: bool,
     cx: &mut AsyncApp,
 ) -> Option<WorkspaceOpenTarget> {
     cx.update(|cx| {
@@ -11710,10 +11744,20 @@ pub fn find_existing_workspace(
                             continue;
                         }
 
-                        let paths = paths_for_candidate(abs_paths, host, project.path_style(cx));
+                        let style = project.path_style(cx);
+                        let paths = paths_for_candidate(abs_paths, host, style);
+                        let depth = (open_options.workspace_matching
+                            == WorkspaceMatching::MatchFileProject)
+                            .then(|| {
+                                file_project_depth(&paths, &workspace_ref.root_paths(cx), style)
+                            })
+                            .flatten();
                         let visibility = match open_options.workspace_matching {
                             WorkspaceMatching::None => None,
-                            WorkspaceMatching::MatchExact => {
+                            WorkspaceMatching::MatchFileProject if match_by_root => {
+                                depth.map(|_| true)
+                            }
+                            WorkspaceMatching::MatchExact | WorkspaceMatching::MatchFileProject => {
                                 project.visibility_for_paths(&paths, true, cx)
                             }
                             WorkspaceMatching::MatchSubpaths => {
@@ -11725,7 +11769,7 @@ pub fn find_existing_workspace(
                         };
 
                         let match_priority = visibility
-                            .map(|visible| (visible, Some(window.into()) == active_window));
+                            .map(|visible| (visible, depth, Some(window.into()) == active_window));
                         if match_priority > best_match {
                             existing = Some(WorkspaceOpenTarget {
                                 window,
@@ -11770,7 +11814,11 @@ pub fn find_existing_workspace(
                 })
             });
 
-            if open_options.wait && existing.is_some() && all_paths_are_files {
+            if open_options.wait
+                && existing.is_some()
+                && all_paths_are_files
+                && open_options.workspace_matching != WorkspaceMatching::MatchFileProject
+            {
                 existing = preferred_workspace_target(host, OpenVisible::None, cx).or(existing);
             }
         }
@@ -11788,6 +11836,9 @@ pub enum WorkspaceMatching {
     /// Match paths against existing worktree roots and files within them.
     #[default]
     MatchExact,
+    /// For CLI existing-window requests, also resolve confirmed files against ignored
+    /// subtrees and recent projects before falling back to an unrelated window.
+    MatchFileProject,
     /// Match files and directories inside existing worktrees, excluding the
     /// worktree roots themselves.
     MatchSubpaths,
@@ -11965,6 +12016,52 @@ pub fn open_paths(
             find_existing_workspace(&abs_paths, &open_options, &ProjectHost::Local, cx);
 
         let mut creation_window = open_options.requesting_window;
+
+        if reuse_target.is_none()
+            && open_options.workspace_matching == WorkspaceMatching::MatchFileProject
+            && !abs_paths.is_empty()
+        {
+            if let Some(candidate) =
+                find_workspace_target(&abs_paths, &open_options, &ProjectHost::Local, true, cx)
+            {
+                if futures::future::join_all(
+                    abs_paths.iter().map(|path| app_state.fs.is_file(path)),
+                )
+                .await
+                .into_iter()
+                .all(|is_file| is_file)
+                {
+                    reuse_target = Some(candidate);
+                }
+            } else if let Some(roots) = cx
+                .background_spawn({
+                    let db = cx.update(|cx| WorkspaceDb::global(cx));
+                    let files = abs_paths.clone();
+                    let fs = app_state.fs.clone();
+                    async move { db.local_project_for_files(&files, fs.as_ref()).await }
+                })
+                .await
+            {
+                let restored = cx
+                    .update(|cx| {
+                        Workspace::new_local(
+                            roots.ordered_paths().cloned().collect(),
+                            app_state.clone(),
+                            None,
+                            open_options.env.clone(),
+                            None,
+                            open_options.open_mode,
+                            cx,
+                        )
+                    })
+                    .await?;
+                reuse_target = Some(WorkspaceOpenTarget {
+                    window: restored.window,
+                    workspace: restored.workspace,
+                    visible: OpenVisible::All,
+                });
+            }
+        }
 
         // Fallback: if no workspace contains the paths and all paths are files,
         // prefer an existing local workspace window (active window first).
@@ -12194,6 +12291,105 @@ pub fn create_and_open_local_file(
     })
 }
 
+pub fn remote_file_project_candidate(
+    paths: &[PathBuf],
+    options: &OpenOptions,
+    connection: &RemoteConnectionOptions,
+    cx: &mut AsyncApp,
+) -> Option<WorkspaceOpenTarget> {
+    let host = ProjectHost::Remote(connection);
+    // Home-relative URLs can only be expanded on the remote. Use a matching connection
+    // for metadata, then match the expanded paths again before activating any window.
+    if paths
+        .iter()
+        .any(|path| path.starts_with("/~") || path.starts_with("~"))
+    {
+        return cx.update(|cx| preferred_workspace_target(&host, OpenVisible::All, cx));
+    }
+    find_workspace_target(paths, options, &host, true, cx)
+}
+
+pub async fn resolve_remote_files(
+    project: &Entity<Project>,
+    paths: &[PathBuf],
+    cx: &AsyncApp,
+) -> Option<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for path in paths {
+        let path = path.to_str()?;
+        let path = path
+            .strip_prefix('/')
+            .filter(|path| path.starts_with('~'))
+            .unwrap_or(path);
+        let resolved = project
+            .read_with(cx, |project, cx| project.resolve_abs_path(path, cx))
+            .await?;
+        if resolved.is_dir() {
+            return None;
+        }
+        files.push(PathBuf::from(resolved.into_abs_path()?));
+    }
+    (!files.is_empty()).then_some(files)
+}
+
+async fn recent_remote_file_project(
+    project: &Entity<Project>,
+    paths: &[PathBuf],
+    connection_id: RemoteConnectionId,
+    app_state: &AppState,
+    cx: &AsyncApp,
+) -> Option<(SerializedWorkspace, Vec<PathBuf>)> {
+    let files = resolve_remote_files(project, paths, cx).await?;
+    let (connection, style) = project.read_with(cx, |project, cx| {
+        (
+            project.remote_connection_options(cx).cloned(),
+            project.path_style(cx),
+        )
+    });
+    let connection = connection?;
+    let db = cx.update(|cx| WorkspaceDb::global(cx));
+    let candidates = cx
+        .background_spawn({
+            let files = files.clone();
+            let db = db.clone();
+            async move { db.file_project_candidates(&files, Some(connection_id), style) }
+        })
+        .await
+        .log_err()?;
+    'candidate: for roots in candidates {
+        // SSH arguments are not part of the persisted connection ID. Never restore a
+        // live workspace's state through a different set of connection arguments.
+        let Some(saved) = db.remote_workspace_for_roots(roots.paths(), connection_id) else {
+            continue;
+        };
+        if app_state.workspace_store.read_with(cx, |store, cx| {
+            store
+                .workspaces()
+                .filter_map(|workspace| workspace.upgrade())
+                .any(|workspace| {
+                    let workspace = workspace.read(cx);
+                    workspace.database_id() == Some(saved.id)
+                        && !matches_requested_host(
+                            workspace.project().read(cx),
+                            &ProjectHost::Remote(&connection),
+                            cx,
+                        )
+                })
+        }) {
+            continue;
+        }
+        for root in roots.paths() {
+            let metadata =
+                project.read_with(cx, |project, cx| project.host_path_is_dir(root, cx))?;
+            if metadata.await.log_err().flatten().is_none() {
+                continue 'candidate;
+            }
+        }
+        return Some((saved, files));
+    }
+    None
+}
+
 pub fn open_remote_project_with_new_connection(
     window: WindowHandle<MultiWorkspace>,
     remote_connection: Arc<dyn RemoteConnection>,
@@ -12201,22 +12397,27 @@ pub fn open_remote_project_with_new_connection(
     delegate: Arc<dyn RemoteClientDelegate>,
     app_state: Arc<AppState>,
     paths: Vec<PathBuf>,
+    resolve_file_project: bool,
     cx: &mut App,
 ) -> Task<Result<(Option<Entity<Workspace>>, Vec<Option<Box<dyn ItemHandle>>>)>> {
     cx.spawn(async move |cx| {
-        let (workspace_id, serialized_workspace) =
+        let (connection_id, serialized_workspace) =
             deserialize_remote_project(remote_connection.connection_options(), paths.clone(), cx)
                 .await?;
+        // A new CLI path can be a file in a saved project. Delay allocating a database
+        // row until the server can tell us whether the path is a file or a directory.
+        let workspace_id = match &serialized_workspace {
+            Some(saved) => Some(saved.id),
+            None if resolve_file_project => None,
+            None => Some(cx.update(|cx| WorkspaceDb::global(cx)).next_id().await?),
+        };
+        let identifier = workspace_id.map_or_else(ConnectionIdentifier::setup, |id| {
+            ConnectionIdentifier::Workspace(id.0)
+        });
 
         let session = match cx
             .update(|cx| {
-                remote::RemoteClient::new(
-                    ConnectionIdentifier::Workspace(workspace_id.0),
-                    remote_connection,
-                    cancel_rx,
-                    delegate,
-                    cx,
-                )
+                remote::RemoteClient::new(identifier, remote_connection, cancel_rx, delegate, cx)
             })
             .await?
         {
@@ -12237,7 +12438,20 @@ pub fn open_remote_project_with_new_connection(
             )
         });
 
-        let (workspace, items) = open_remote_project_inner(
+        let (paths, workspace_id, serialized_workspace, files) = if resolve_file_project
+            && let Some((saved, files)) =
+                recent_remote_file_project(&project, &paths, connection_id, &app_state, cx).await
+        {
+            let roots = saved.paths.ordered_paths().cloned().collect();
+            (roots, saved.id, Some(saved), Some(files))
+        } else {
+            let id = match workspace_id {
+                Some(id) => id,
+                None => cx.update(|cx| WorkspaceDb::global(cx)).next_id().await?,
+            };
+            (paths, id, serialized_workspace, None)
+        };
+        let (workspace, mut items) = open_remote_project_inner(
             project,
             paths,
             workspace_id,
@@ -12249,6 +12463,27 @@ pub fn open_remote_project_with_new_connection(
             cx,
         )
         .await?;
+        if let Some(files) = files {
+            let results = window
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.open_paths(files, OpenOptions::default(), None, window, cx)
+                    })
+                })?
+                .await;
+            items = workspace.update(cx, |workspace, cx| {
+                results
+                    .into_iter()
+                    .map(|result| match result? {
+                        Ok(item) => Some(item),
+                        Err(error) => {
+                            workspace.show_error(format!("{error:#}"), cx);
+                            None
+                        }
+                    })
+                    .collect()
+            });
+        }
         Ok((Some(workspace), items))
     })
 }
@@ -12264,8 +12499,12 @@ pub fn open_remote_project_with_existing_connection(
     cx: &mut AsyncApp,
 ) -> Task<Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)>> {
     cx.spawn(async move |cx| {
-        let (workspace_id, serialized_workspace) =
-            deserialize_remote_project(connection_options.clone(), paths.clone(), cx).await?;
+        let (_, serialized_workspace) =
+            deserialize_remote_project(connection_options, paths.clone(), cx).await?;
+        let workspace_id = match &serialized_workspace {
+            Some(saved) => saved.id,
+            None => cx.update(|cx| WorkspaceDb::global(cx)).next_id().await?,
+        };
 
         open_remote_project_inner(
             project,
@@ -12416,7 +12655,7 @@ fn deserialize_remote_project(
     connection_options: RemoteConnectionOptions,
     paths: Vec<PathBuf>,
     cx: &AsyncApp,
-) -> Task<Result<(WorkspaceId, Option<SerializedWorkspace>)>> {
+) -> Task<Result<(RemoteConnectionId, Option<SerializedWorkspace>)>> {
     let db = cx.update(|cx| WorkspaceDb::global(cx));
     cx.background_spawn(async move {
         let remote_connection_id = db
@@ -12425,15 +12664,7 @@ fn deserialize_remote_project(
 
         let serialized_workspace = db.remote_workspace_for_roots(&paths, remote_connection_id);
 
-        let workspace_id = if let Some(workspace_id) =
-            serialized_workspace.as_ref().map(|workspace| workspace.id)
-        {
-            workspace_id
-        } else {
-            db.next_id().await?
-        };
-
-        Ok((workspace_id, serialized_workspace))
+        Ok((remote_connection_id, serialized_workspace))
     })
 }
 
