@@ -120,6 +120,32 @@ impl Settings for RemoteSettings {
     }
 }
 
+async fn find_open_remote_file_project(
+    paths: &[PathBuf],
+    options: &OpenOptions,
+    connection: &RemoteConnectionOptions,
+    cx: &mut AsyncApp,
+) -> Option<(
+    workspace::WorkspaceOpenTarget,
+    Vec<PathBuf>,
+    Vec<PathWithPosition>,
+)> {
+    let candidate = workspace::remote_file_project_candidate(paths, options, connection, cx)?;
+    let project = candidate
+        .workspace
+        .read_with(cx, |workspace, _| workspace.project().clone());
+    let client = project.read_with(cx, |project, _| project.remote_client())?;
+    if client.read_with(cx, |client, _| client.connection_state()) == ConnectionState::Reconnecting
+    {
+        wait_while_reconnecting(&client, cx).await;
+    }
+    let remote = client.read_with(cx, |client, _| client.remote_connection())?;
+    let (targets, positions) = determine_paths_with_positions(&remote, paths.to_vec()).await;
+    let files = workspace::resolve_remote_files(&project, &targets, cx).await?;
+    let target = workspace::remote_file_project_candidate(&files, options, connection, cx)?;
+    Some((target, files, positions))
+}
+
 pub async fn open_remote_project(
     connection_options: RemoteConnectionOptions,
     paths: Vec<PathBuf>,
@@ -129,12 +155,23 @@ pub async fn open_remote_project(
 ) -> Result<WindowHandle<MultiWorkspace>> {
     let created_new_window = open_options.requesting_window.is_none();
 
-    let existing = find_existing_workspace(
+    let resolve_file_project =
+        open_options.workspace_matching == workspace::WorkspaceMatching::MatchFileProject;
+    let mut existing = find_existing_workspace(
         &paths,
         &open_options,
         &ProjectHost::Remote(&connection_options),
         cx,
     );
+    let mut resolved = None;
+    if existing.is_none()
+        && resolve_file_project
+        && let Some((target, files, positions)) =
+            find_open_remote_file_project(&paths, &open_options, &connection_options, cx).await
+    {
+        existing = Some(target);
+        resolved = Some((files, positions));
+    }
 
     if let Some(existing) = existing {
         let existing_window = existing.window;
@@ -168,8 +205,10 @@ pub async fn open_remote_project(
         });
 
         if let Some(remote_connection) = remote_connection {
-            let (resolved_paths, paths_with_positions) =
-                determine_paths_with_positions(&remote_connection, paths).await;
+            let (resolved_paths, paths_with_positions) = match resolved {
+                Some(resolved) => resolved,
+                None => determine_paths_with_positions(&remote_connection, paths).await,
+            };
 
             let open_results = existing_window
                 .update(cx, |multi_workspace, window, cx| {
@@ -383,6 +422,7 @@ pub async fn open_remote_project(
                     delegate.clone(),
                     app_state.clone(),
                     paths.clone(),
+                    resolve_file_project,
                     cx,
                 )
             })
@@ -654,6 +694,34 @@ mod tests {
         );
 
         assert_eq!(found.map(|target| target.window), Some(window));
+        let options = OpenOptions {
+            workspace_matching: workspace::WorkspaceMatching::MatchFileProject,
+            ..Default::default()
+        };
+        for other in [
+            SshConnectionOptions {
+                username: Some("other".into()),
+                ..host()
+            },
+            SshConnectionOptions {
+                port: Some(2222),
+                ..host()
+            },
+            SshConnectionOptions {
+                args: Some(vec!["-l".into(), "other".into()]),
+                ..host()
+            },
+        ] {
+            assert!(
+                workspace::remote_file_project_candidate(
+                    &[PathBuf::from("/C:/project/.env")],
+                    &options,
+                    &RemoteConnectionOptions::Ssh(other),
+                    &mut async_cx,
+                )
+                .is_none()
+            );
+        }
     }
 
     // A retained workspace on a Windows host matches the requested host, which now answers with a
@@ -919,6 +987,10 @@ mod tests {
             .insert_tree(
                 path!("/project"),
                 json!({
+                    ".git": {},
+                    ".gitignore": ".env\nlogs/\n",
+                    ".env": "ignored",
+                    "logs": { "nested": { "a.log": "one\ntwo" } },
                     "src": {
                         "main.rs": "fn main() {}",
                         "lib.rs": "pub fn hello() {}",
@@ -955,6 +1027,168 @@ mod tests {
         drop(connect_guard);
 
         (opts, headless)
+    }
+
+    #[gpui::test]
+    async fn test_cli_file_project_reuses_ignored_remote_files(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let (options, _server) = init_remote_server(cx, server_cx).await;
+        let mut async_cx = cx.to_async();
+        let root = PathBuf::from(path!("/project"));
+        let window = open_remote_project(
+            options.clone(),
+            vec![root.clone()],
+            app_state.clone(),
+            OpenOptions::default(),
+            &mut async_cx,
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        let cli_options = OpenOptions {
+            workspace_matching: workspace::WorkspaceMatching::MatchFileProject,
+            ..Default::default()
+        };
+        for path in [path!("/project/.env"), path!("/project/logs/nested/a.log")] {
+            let paths = vec![PathBuf::from(path)];
+            assert!(
+                find_existing_workspace(
+                    &paths,
+                    &OpenOptions::default(),
+                    &ProjectHost::Remote(&options),
+                    &mut async_cx
+                )
+                .is_none()
+            );
+            let opened = open_remote_project(
+                options.clone(),
+                paths,
+                app_state.clone(),
+                cli_options.clone(),
+                &mut async_cx,
+            )
+            .await
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(opened, window);
+        }
+        assert_eq!(cx.windows().len(), 1);
+        let project = window
+            .update(cx, |multi_workspace, _, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                assert_eq!(
+                    workspace.root_paths(cx).as_slice(),
+                    &[Arc::<Path>::from(root)]
+                );
+                assert_eq!(
+                    multi_workspace
+                        .active_item_as::<Editor>(cx)
+                        .unwrap()
+                        .read(cx)
+                        .text(cx),
+                    "one\ntwo"
+                );
+                workspace.project().clone()
+            })
+            .unwrap();
+        assert!(
+            workspace::resolve_remote_files(
+                &project,
+                &[PathBuf::from(path!("/project/logs/nested"))],
+                &async_cx
+            )
+            .await
+            .is_none()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_cli_file_project_restores_recent_remote_project(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+        reopened_server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let (options, _server) = init_remote_server(cx, server_cx).await;
+        let host = RemoteConnectionOptions::Ssh(SshConnectionOptions {
+            host: "example.org".into(),
+            username: Some("developer".into()),
+            port: Some(2222),
+            ..Default::default()
+        });
+        cx.update(|cx| {
+            remote::MockConnection::report_connection_options(&options, host.clone(), cx)
+        });
+        let mut async_cx = cx.to_async();
+        let root = PathBuf::from(path!("/project"));
+        let window = open_remote_project(
+            options.clone(),
+            vec![root.clone()],
+            app_state.clone(),
+            OpenOptions::default(),
+            &mut async_cx,
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        let (saved_id, flush) = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    (
+                        workspace.database_id().unwrap(),
+                        workspace.flush_serialization(window, cx),
+                    )
+                })
+            })
+            .unwrap();
+        flush.await;
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+        let (options, _reopened_server) = init_remote_server(cx, reopened_server_cx).await;
+        cx.update(|cx| remote::MockConnection::report_connection_options(&options, host, cx));
+        let opened = open_remote_project(
+            options,
+            vec![PathBuf::from(format!(
+                "{}:2:2",
+                path!("/project/logs/nested/a.log")
+            ))],
+            app_state,
+            OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::MatchFileProject,
+                ..Default::default()
+            },
+            &mut async_cx,
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        opened
+            .update(cx, |multi_workspace, _, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                assert_eq!(workspace.database_id(), Some(saved_id));
+                assert_eq!(
+                    workspace.root_paths(cx).as_slice(),
+                    &[Arc::<Path>::from(root)]
+                );
+                multi_workspace
+                    .active_item_as::<Editor>(cx)
+                    .unwrap()
+                    .update(cx, |editor, cx| {
+                        assert_eq!(editor.text(cx), "one\ntwo");
+                        let point = editor
+                            .selections
+                            .newest_adjusted(&editor.display_snapshot(cx))
+                            .head();
+                        assert_eq!((point.row, point.column), (1, 1));
+                    });
+            })
+            .unwrap();
     }
 
     #[gpui::test]

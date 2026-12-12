@@ -2105,6 +2105,51 @@ impl WorkspaceDb {
         any_dir
     }
 
+    pub(crate) fn file_project_candidates(
+        &self,
+        files: &[PathBuf],
+        remote: Option<RemoteConnectionId>,
+        style: PathStyle,
+    ) -> Result<Vec<PathList>> {
+        // Filter the raw history before probing any roots. The UI's Git identity grouping
+        // can discard a different checkout of the same repository.
+        let mut candidates = Vec::new();
+        for (_, roots, _, connection, _, saved_style, timestamp) in self.recent_workspaces()? {
+            if connection != remote
+                || (remote.is_none() && contains_wsl_path(&roots))
+                || (remote.is_some() && saved_style.is_some_and(|saved| saved != style))
+            {
+                continue;
+            }
+            if let Some(depth) = super::file_project_depth(files, roots.paths(), style) {
+                candidates.push((depth, timestamp, roots));
+            }
+        }
+        candidates.sort_by_key(|(depth, timestamp, _)| std::cmp::Reverse((*depth, *timestamp)));
+        Ok(candidates.into_iter().map(|(_, _, roots)| roots).collect())
+    }
+
+    pub async fn local_project_for_files(
+        &self,
+        files: &[PathBuf],
+        fs: &dyn Fs,
+    ) -> Option<PathList> {
+        for file in files {
+            if !fs.is_file(file).await {
+                return None;
+            }
+        }
+        for roots in self
+            .file_project_candidates(files, None, PathStyle::local())
+            .log_err()?
+        {
+            if Self::all_paths_exist_with_a_directory(roots.paths(), fs).await {
+                return Some(roots);
+            }
+        }
+        None
+    }
+
     // Returns the raw recent workspace history. Scratch workspaces (no paths) are filtered
     // out because they are restored separately by `last_session_workspace_locations`.
     pub async fn recent_project_workspaces_ungrouped(
@@ -7018,6 +7063,84 @@ mod tests {
         );
         assert_eq!(result[0].workspace_id, WorkspaceId(2));
         assert_eq!(result[0].timestamp, t1);
+    }
+
+    #[gpui::test]
+    async fn test_cli_file_project_candidates_respect_depth_time_and_host(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let db = WorkspaceDb::open_test_db("test_cli_file_project_candidates").await;
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/"),
+            json!({"repo": {"nested": {"file": ""}}, "second": {}, "repository": {"file": ""}}),
+        )
+        .await;
+        let repo = Path::new(path!("/repo"));
+        let nested = Path::new(path!("/repo/nested"));
+        let second = Path::new(path!("/second"));
+        for (id, roots) in [
+            (1, vec![nested]),
+            (2, vec![second, nested]),
+            (3, vec![repo]),
+            (4, vec![nested, Path::new(path!("/missing"))]),
+        ] {
+            db.save_workspace(workspace_with(id, &roots, empty_pane_group(), None))
+                .await;
+            db.set_timestamp_for_tests(WorkspaceId(id as i64), format!("2024-01-01 00:00:0{id}"))
+                .await
+                .unwrap();
+        }
+        let file = PathBuf::from(path!("/repo/nested/file"));
+        let best = db
+            .local_project_for_files(&[file], fs.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            best.ordered_paths().collect::<Vec<_>>(),
+            vec![second, nested]
+        );
+        for path in [
+            path!("/repository/file"),
+            path!("/repo/nested"),
+            path!("/repo/missing"),
+        ] {
+            assert!(
+                db.local_project_for_files(&[PathBuf::from(path)], fs.as_ref())
+                    .await
+                    .is_none()
+            );
+        }
+        for (id, host) in [(5, "host-a"), (6, "host-b")] {
+            let mut workspace =
+                remote_workspace_with(id, host, &[Path::new("/repo"), Path::new(host)]);
+            workspace.path_style = PathStyle::Unix;
+            db.save_workspace(workspace).await;
+        }
+        let host = db
+            .get_or_create_remote_connection(RemoteConnectionOptions::Ssh(SshConnectionOptions {
+                host: "host-b".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.file_project_candidates(&[PathBuf::from("/repo/file")], Some(host), PathStyle::Unix)
+                .unwrap(),
+            vec![PathList::new(&["/repo", "host-b"])]
+        );
+        assert_eq!(
+            super::super::file_project_depth(
+                &["C:/repo/src/main.rs"],
+                &[r"C:\repo"],
+                PathStyle::Windows
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            super::super::file_project_depth(&["D:/repo/file"], &[r"C:\repo"], PathStyle::Windows),
+            None
+        );
     }
 
     #[gpui::test]

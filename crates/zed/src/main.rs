@@ -1023,10 +1023,10 @@ pub(crate) fn open_startup_request(
         };
 
         let mut requested = cx
-            .spawn({
+            .background_spawn({
                 let fs = app_state.fs.clone();
                 let db = cx.update(|cx| workspace::WorkspaceDb::global(cx));
-                async move |_| RequestedProject::new(fs.as_ref(), &db, &requested).await
+                async move { RequestedProject::new(fs.as_ref(), &db, &requested).await }
             })
             .fuse();
         let requested = futures::select_biased! {
@@ -1038,9 +1038,10 @@ pub(crate) fn open_startup_request(
             return;
         };
         let joins_restored_windows = requested.joins_restored_windows;
+        let has_file_project = requested.file_project.is_some();
         let restored_in_time =
             restore_local_windows(&app_state, requested, &mut restore_wait, cx).await;
-        if !joins_restored_windows || !restored_in_time {
+        if (!joins_restored_windows || !restored_in_time) && !has_file_project {
             request.open_in_new_window();
         }
         request.open(app_state, cx);
@@ -1126,6 +1127,7 @@ impl StartupRequest {
 struct RequestedPaths {
     paths: Vec<String>,
     reuses_windows: bool,
+    resolve_file_project: bool,
 }
 
 impl RequestedPaths {
@@ -1137,6 +1139,7 @@ impl RequestedPaths {
             && (!request.open_paths.is_empty() || !request.diff_paths.is_empty());
         opens_local_paths.then(|| Self {
             paths: request.open_paths.clone(),
+            resolve_file_project: false,
             reuses_windows: !request.open_paths.is_empty()
                 && request.diff_paths.is_empty()
                 && !request.dev_container
@@ -1167,6 +1170,10 @@ impl RequestedPaths {
         if *wait {
             return None;
         }
+        let resolve_file_project = diff_paths.is_empty()
+            && !dev_container
+            && zed::effective_cli_open_behavior(*open_behavior, cx)
+                == cli::OpenBehavior::ExistingWindow;
         if !urls.is_empty() {
             let request = OpenRequest::parse(
                 RawOpenRequest {
@@ -1180,7 +1187,10 @@ impl RequestedPaths {
                 cx,
             )
             .ok()?;
-            return Self::of_request(&request);
+            return Some(Self {
+                resolve_file_project,
+                ..Self::of_request(&request)?
+            });
         }
         if paths.is_empty()
             && diff_paths.is_empty()
@@ -1197,6 +1207,7 @@ impl RequestedPaths {
         }
         Some(Self {
             paths: requested,
+            resolve_file_project,
             reuses_windows: !paths.is_empty()
                 && diff_paths.is_empty()
                 && !dev_container
@@ -1214,6 +1225,7 @@ struct RequestedProject {
     roots: Vec<PathBuf>,
     repositories: PathList,
     joins_restored_windows: bool,
+    file_project: Option<PathList>,
 }
 
 impl RequestedProject {
@@ -1231,6 +1243,13 @@ impl RequestedProject {
             }
         }
         let paths = resolved_paths(fs, &paths).await;
+        // Resolve ownership within the startup deadline: once it expires the request
+        // must be dispatched without waiting for further filesystem or database reads.
+        let file_project = if requested.resolve_file_project {
+            db.local_project_for_files(&paths, fs).await
+        } else {
+            None
+        };
         let roots = outermost_paths(&paths);
         let repositories = PathList::new(&repository_paths(fs, &roots).await);
         Self {
@@ -1238,6 +1257,7 @@ impl RequestedProject {
             roots,
             repositories,
             joins_restored_windows,
+            file_project,
         }
     }
 
@@ -1264,7 +1284,10 @@ impl RequestedProject {
         if saved.location != SerializedWorkspaceLocation::Local {
             return None;
         }
-        if self.opens(fs, saved.paths.paths()).await {
+        // A terminal request needs to create its project with the supplied environment.
+        if (!self.joins_restored_windows && self.file_project.as_ref() == Some(&saved.paths))
+            || self.opens(fs, saved.paths.paths()).await
+        {
             return None;
         }
         let mut project_groups = Vec::new();
