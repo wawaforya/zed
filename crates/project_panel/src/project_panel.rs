@@ -21,11 +21,11 @@ use gpui::{
     ClipboardEntry as GpuiClipboardEntry, ClipboardItem, Context, CursorStyle, DismissEvent, Div,
     DragMoveEvent, Entity, EventEmitter, ExternalDragPayload, ExternalPaths, FileDragPaths,
     FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, KeyContext,
-    ListHorizontalSizingBehavior, ListSizingBehavior, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseExitEvent, ParentElement, PathPromptOptions, Pixels, Point,
-    PromptLevel, Render, ScrollStrategy, Stateful, Styled, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, div, hsla,
-    linear_color_stop, linear_gradient, point, px, size, transparent_white, uniform_list,
+    ListHorizontalSizingBehavior, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseExitEvent, ParentElement, PathPromptOptions, Pixels, Point, PromptLevel, Render,
+    ScrollStrategy, Stateful, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity,
+    Window, actions, anchored, deferred, div, hsla, linear_color_stop, linear_gradient, point, px,
+    size, transparent_white, uniform_list,
 };
 use itertools::Itertools;
 use language::DiagnosticSeverity;
@@ -52,7 +52,7 @@ use std::{
     cell::OnceCell,
     cmp,
     collections::HashSet,
-    ops::{Neg, Range},
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -144,6 +144,7 @@ pub struct ProjectPanel {
     fs: Arc<dyn Fs>,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
+    scroll_space: ui::ListScrollSpace,
     // An update loop that keeps incrementing/decrementing scroll offset while there is a dragged entry that's
     // hovered over the start/end of a list.
     hover_scroll_task: Option<Task<()>>,
@@ -912,6 +913,7 @@ impl ProjectPanel {
                 diagnostic_counts: Default::default(),
                 diagnostic_summary_update: Task::ready(()),
                 scroll_handle,
+                scroll_space: ui::ListScrollSpace::default(),
                 mouse_down: false,
                 hover_expand_task: None,
                 previous_drag_position: None,
@@ -1397,18 +1399,7 @@ impl ProjectPanel {
 
     /// The height of a single row in the entries list, as measured by the list during its last layout.
     fn entry_row_height(&self) -> Option<Pixels> {
-        let item_count: usize = self
-            .state
-            .visible_entries
-            .iter()
-            .map(|worktree| worktree.entries.len())
-            .sum();
-        if item_count == 0 {
-            return None;
-        }
-        let last_item_size = self.scroll_handle.0.borrow().last_item_size?;
-        let row_height = last_item_size.contents.height / item_count as f32;
-        (row_height > Pixels::ZERO).then_some(row_height)
+        self.scroll_space.row_height()
     }
 
     /// Scrolls the entries list the minimal amount needed for the selected entry to be fully
@@ -7641,6 +7632,14 @@ impl Render for ProjectPanel {
                 .map(|worktree| worktree.entries.len())
                 .sum();
 
+            let layout = self.scroll_space.layout(
+                item_count,
+                panel_settings.scroll_beyond_last_file.page_fraction(),
+                cx,
+            );
+
+            let layout_count = layout.item_count();
+
             fn handle_drag_move<T: 'static>(
                 this: &mut ProjectPanel,
                 e: &DragMoveEvent<T>,
@@ -7805,11 +7804,13 @@ impl Render for ProjectPanel {
                 })
                 .track_focus(&self.focus_handle(cx))
                 .child(
-                    v_flex()
-                        .child(
-                            uniform_list("entries", item_count, {
-                                cx.processor(|this, range: Range<usize>, window, cx| {
-                                    this.rendered_entries_len = range.end - range.start;
+                    v_flex().size_full().child(
+                        layout.with_blank_area(
+                            uniform_list("entries", layout_count, {
+                                cx.processor(move |this, range: Range<usize>, window, cx| {
+                                    let range = range.start..range.end.min(item_count);
+                                    this.sticky_items_count = 0;
+                                    this.rendered_entries_len = range.len();
                                     let mut items = Vec::with_capacity(this.rendered_entries_len);
                                     let marked_selections: Arc<[SelectedEntry]> =
                                         Arc::from(this.marked_entries.clone());
@@ -7839,8 +7840,8 @@ impl Render for ProjectPanel {
                                     .with_compute_indents_fn(
                                         cx.entity(),
                                         |this, range, window, cx| {
-                                            let mut items =
-                                                SmallVec::with_capacity(range.end - range.start);
+                                            let requested = range.len();
+                                            let mut items = SmallVec::with_capacity(requested);
                                             this.iter_visible_entries(
                                                 range,
                                                 window,
@@ -7853,6 +7854,7 @@ impl Render for ProjectPanel {
                                                     items.push(depth);
                                                 },
                                             );
+                                            items.resize(requested, 0);
                                             items
                                         },
                                     )
@@ -8023,7 +8025,6 @@ impl Render for ProjectPanel {
                                     sticky_items
                                 })
                             })
-                            .with_sizing_behavior(ListSizingBehavior::Infer)
                             .with_horizontal_sizing_behavior(if horizontal_scroll {
                                 ListHorizontalSizingBehavior::Unconstrained
                             } else {
@@ -8033,10 +8034,9 @@ impl Render for ProjectPanel {
                                 list.with_width_from_item(self.state.max_width_item_index)
                             })
                             .track_scroll(&self.scroll_handle),
-                        )
-                        .child(
                             div()
                                 .id("project-panel-blank-area")
+                                .debug_selector(|| "project-panel-blank-area".into())
                                 .block_mouse_except_scroll()
                                 // `block_mouse_except_scroll` prevents the dock's own
                                 // focus-follows-mouse hover handler from seeing this area,
@@ -8046,24 +8046,6 @@ impl Render for ProjectPanel {
                                     cx,
                                 )
                                 .flex_grow_1()
-                                .on_scroll({
-                                    let scroll_handle = self.scroll_handle.clone();
-                                    let entity_id = cx.entity().entity_id();
-                                    move |event, window, cx| {
-                                        let state = scroll_handle.0.borrow();
-                                        let base_handle = &state.base_handle;
-                                        let current_offset = base_handle.offset();
-                                        let max_offset = base_handle.max_offset();
-                                        let delta = event.delta.pixel_delta(window.line_height());
-                                        let new_offset = (current_offset + delta)
-                                            .clamp(&max_offset.neg(), &Point::default());
-
-                                        if new_offset != current_offset {
-                                            base_handle.set_offset(new_offset);
-                                            cx.notify(entity_id);
-                                        }
-                                    }
-                                })
                                 .when(
                                     self.drag_target_entry.as_ref().is_some_and(
                                         |entry| match entry {
@@ -8193,8 +8175,8 @@ impl Render for ProjectPanel {
                                         },
                                     ))
                                 }),
-                        )
-                        .size_full(),
+                        ),
+                    ),
                 )
                 .custom_scrollbars(
                     {

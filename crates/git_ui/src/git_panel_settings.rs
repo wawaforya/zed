@@ -34,6 +34,7 @@ pub struct GitPanelSettings {
     pub starts_open: bool,
     pub commit_title_max_length: usize,
     pub entry_primary_click_action: GitPanelClickBehavior,
+    pub scroll_beyond_last_file: settings::ScrollBeyondLastFile,
     pub commit_editor: GitPanelCommitEditor,
 }
 
@@ -85,6 +86,7 @@ impl Settings for GitPanelSettings {
             starts_open: git_panel.starts_open.unwrap(),
             commit_title_max_length: git_panel.commit_title_max_length.unwrap(),
             entry_primary_click_action: git_panel.entry_primary_click_action.unwrap(),
+            scroll_beyond_last_file: git_panel.scroll_beyond_last_file.unwrap_or_default(),
             commit_editor: git_panel.commit_editor.unwrap(),
         }
     }

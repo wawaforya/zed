@@ -896,6 +896,8 @@ pub struct ProjectPanelSettingsContent {
     ///
     /// Default: true
     pub sticky_scroll: Option<bool>,
+    /// How far to scroll past the last file in the project tree. Default: half_page.
+    pub scroll_beyond_last_file: Option<crate::ScrollBeyondLastFile>,
     /// Whether to enable drag-and-drop operations in the project panel.
     ///
     /// Default: true
