@@ -11396,6 +11396,291 @@ async fn test_reveal_in_file_manager_path_falls_back_to_worktree_root(
 }
 
 #[gpui::test]
+async fn test_custom_hidden_reveal_and_status_button(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let source = "[hidden]\nfiles = ['*.LOG']\nfolders = ['build']";
+    for root in ["/alpha", "/beta"] {
+        fs.insert_tree(
+            root,
+            json!({
+                ".zed": {"customization.toml": source},
+                "file.log": "contents", "visible": "",
+                "build": {"a.txt": ""}
+            }),
+        )
+        .await;
+    }
+    let project = Project::test(fs.clone(), ["/alpha".as_ref(), "/beta".as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .expect("workspace");
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let handle = cx.entity();
+        let button = cx.new(|cx| CustomHiddenFilesButton::new(&handle, cx));
+        workspace
+            .status_bar()
+            .update(cx, |bar, cx| bar.add_left_item(button, window, cx));
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.open_panel::<ProjectPanel>(window, cx);
+        panel
+    });
+    cx.run_until_parked();
+    let file = find_project_entry(&panel, "alpha/file.log", cx).expect("file in Worktree");
+    let other = find_project_entry(&panel, "beta/file.log", cx).expect("other Worktree");
+    let nested = find_project_entry(&panel, "alpha/build/a.txt", cx).expect("hidden subtree");
+    let visible = find_project_entry(&panel, "alpha/visible", cx).expect("visible file");
+    let shown = |id, cx: &VisualTestContext| {
+        panel.read_with(cx, |panel, _| {
+            panel
+                .state
+                .visible_entries
+                .iter()
+                .any(|tree| tree.entries.iter().any(|entry| entry.id == id))
+        })
+    };
+    assert!(!shown(file, cx) && !shown(other, cx));
+    project.update(cx, |_, cx| {
+        cx.emit(project::Event::ActiveEntryChanged(Some(file)))
+    });
+    cx.run_until_parked();
+    assert!(!shown(file, cx));
+    project.update(cx, |_, cx| {
+        cx.emit(project::Event::RevealInProjectPanel(visible))
+    });
+    cx.run_until_parked();
+    assert!(!shown(file, cx));
+    project.update(cx, |_, cx| {
+        cx.emit(project::Event::RevealInProjectPanel(nested))
+    });
+    cx.run_until_parked();
+    assert!(shown(file, cx) && shown(nested, cx) && !shown(other, cx));
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.selection.map(|s| s.entry_id)),
+        Some(nested)
+    );
+    let button = cx
+        .debug_bounds("custom-hidden-files")
+        .expect("status button");
+    cx.simulate_click(button.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(!shown(file, cx) && !shown(nested, cx));
+    panel.read_with(cx, |panel, _| {
+        assert!(panel.marked_entries.is_empty());
+        assert!(panel.selection.is_none());
+    });
+    cx.dispatch_action(ToggleCustomHiddenFiles);
+    cx.run_until_parked();
+    assert!(shown(file, cx) && !shown(other, cx));
+    assert_eq!(
+        fs.load(Path::new("/alpha/.zed/customization.toml"))
+            .await
+            .expect("config"),
+        source
+    );
+}
+
+#[gpui::test]
+async fn test_custom_hidden_requires_worktree_trust(cx: &mut TestAppContext) {
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    init_test(cx);
+    cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({
+            ".zed": {"customization.toml": "[hidden]\nfiles=['a']"}, "a": "", "b": ""
+        }),
+    )
+    .await;
+    let project = Project::test_with_worktree_trust(fs.clone(), ["/root".as_ref()], cx).await;
+    let store = project.read_with(cx, |project, _| project.worktree_store());
+    let id = store.read_with(cx, |store, cx| {
+        store.worktrees().next().expect("root").read(cx).id()
+    });
+    let trust = cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust store"));
+    let loaded = |cx: &TestAppContext| {
+        project.read_with(cx, |project, cx| project.customization(id, cx).is_some())
+    };
+    cx.run_until_parked();
+    assert!(!loaded(cx));
+    fs.insert_file(
+        "/root/.zed/customization.toml",
+        b"[hidden]\nfiles=['b']".to_vec(),
+    )
+    .await;
+    cx.run_until_parked();
+    assert!(!loaded(cx));
+    trust.update(cx, |trust, cx| {
+        trust.trust(&store, HashSet::from_iter([PathTrust::Worktree(id)]), cx)
+    });
+    cx.run_until_parked();
+    project.read_with(cx, |project, cx| {
+        let rules = project
+            .customization(id, cx)
+            .and_then(|config| config.hidden.as_ref())
+            .expect("latest rules");
+        assert!(rules.hides(rel_path("b"), false));
+        assert!(!rules.hides(rel_path("a"), false));
+    });
+    trust.update(cx, |trust, cx| {
+        trust.restrict(
+            store.downgrade(),
+            HashSet::from_iter([PathTrust::Worktree(id)]),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert!(!loaded(cx));
+}
+
+#[gpui::test]
+async fn test_custom_hidden_create_and_rename(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({
+            ".zed": {"customization.toml": "[hidden]\nfiles=['*.tmp']"},
+            "old.txt": "content"
+        }),
+        size(px(900.), px(650.)),
+        cx,
+    )
+    .await;
+    let cx = &mut cx;
+    for (create, name) in [(true, "new.tmp"), (false, "renamed.tmp")] {
+        select_path(&panel, "root/old.txt", cx);
+        panel.update_in(cx, |panel, window, cx| {
+            if create {
+                panel.new_file(&NewFile, window, cx);
+            } else {
+                panel.rename(&Rename, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            panel
+                .filename_editor
+                .update(cx, |editor, cx| editor.set_text(name, window, cx));
+        });
+        cx.run_until_parked();
+        assert!(
+            visible_entries_as_strings(&panel, 0..20, cx)
+                .iter()
+                .any(|row| row.contains("[EDITOR:"))
+        );
+        panel
+            .update_in(cx, |panel, window, cx| {
+                panel.confirm_edit(true, window, cx).expect("valid name")
+            })
+            .await
+            .expect("filesystem operation");
+        cx.run_until_parked();
+        let id = find_project_entry(&panel, &format!("root/{name}"), cx).expect("created entry");
+        panel.read_with(cx, |panel, _| {
+            assert!(
+                !panel
+                    .state
+                    .visible_entries
+                    .iter()
+                    .any(|tree| tree.entries.iter().any(|entry| entry.id == id))
+            );
+            assert!(
+                panel
+                    .selection
+                    .is_none_or(|selection| selection.entry_id != id)
+            );
+            assert!(
+                panel
+                    .marked_entries
+                    .iter()
+                    .all(|entry| entry.entry_id != id)
+            );
+        });
+    }
+}
+
+#[gpui::test]
+async fn test_custom_hidden_reload_and_folding(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        let mut settings = *ProjectPanelSettings::get_global(cx);
+        settings.auto_fold_dirs = true;
+        ProjectPanelSettings::override_global(settings, cx);
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({
+            ".zed": {}, "test.log": "", "note.txt": "",
+            "empty": {"hidden.log": ""}, "src": {"keep": {}, "generated": {"file.rs": ""}},
+            "sub": {".zed": {"customization.toml": "[hidden]\nfiles=['**/*']"}}
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .expect("workspace");
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.open_panel::<ProjectPanel>(window, cx);
+        panel
+    });
+    cx.run_until_parked();
+    let shown = |name: &str, cx: &mut VisualTestContext| {
+        visible_entries_as_strings(&panel, 0..100, cx)
+            .iter()
+            .any(|entry| entry.contains(name))
+    };
+    let path = Path::new("/root/.zed/customization.toml");
+    assert!(shown("test.log", cx));
+    select_path_with_mark(&panel, "root/test.log", cx);
+    fs.insert_file(
+        path,
+        b"[hidden]\nfiles=['**/*.log']\nfolders=['src/generated']".to_vec(),
+    )
+    .await;
+    cx.run_until_parked();
+    assert!(!shown("test.log", cx));
+    assert!(shown("src/keep", cx));
+    let empty = find_project_entry(&panel, "root/empty", cx).expect("empty directory");
+    panel.read_with(cx, |panel, _| {
+        assert!(panel.state.empty_dir_ids.contains(&empty));
+        assert!(panel.selection.is_none() && panel.marked_entries.is_empty());
+    });
+    fs.insert_file(path, b"[hidden".to_vec()).await;
+    cx.run_until_parked();
+    assert!(!shown("test.log", cx));
+    cx.dispatch_action(ToggleCustomHiddenFiles);
+    cx.run_until_parked();
+    assert!(shown("test.log", cx));
+    fs.insert_file(path, b"[hidden]\nfiles=['note.txt']".to_vec())
+        .await;
+    cx.run_until_parked();
+    assert!(shown("note.txt", cx));
+    fs.insert_file(path, b"[hidden]\nenable=false\nfiles=['note.txt']".to_vec())
+        .await;
+    cx.run_until_parked();
+    assert!(shown("note.txt", cx));
+    fs.insert_file(path, b"[hidden]\nenable=true\nfiles=['note.txt']".to_vec())
+        .await;
+    cx.run_until_parked();
+    assert!(!shown("note.txt", cx));
+    fs.remove_file(path, Default::default())
+        .await
+        .expect("delete config");
+    cx.run_until_parked();
+    assert!(shown("note.txt", cx));
+    assert!(panel.read_with(cx, |panel, _| panel.custom_hidden.is_empty()));
+}
+
+#[gpui::test]
 async fn test_hide_hidden_entries(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 

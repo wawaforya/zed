@@ -5,7 +5,9 @@ use dap::adapters::DebugAdapterName;
 use fs::Fs;
 use futures::StreamExt as _;
 use git::repository::DEFAULT_WORKTREE_DIRECTORY;
-use gpui::{AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task};
+use gpui::{
+    AppContext as _, AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task,
+};
 use lsp::{DEFAULT_LSP_REQUEST_TIMEOUT_SECS, LanguageServerName};
 use paths::{
     EDITORCONFIG_NAME, debug_task_file_name, local_debug_file_relative_path,
@@ -32,6 +34,7 @@ use util::{ResultExt, rel_path::RelPath, serde::default_true};
 use worktree::{PathChange, UpdatedEntriesSet, Worktree, WorktreeId};
 
 use crate::{
+    customization::{CUSTOMIZATION_PATH, ProjectCustomization},
     task_store::{TaskSettingsLocation, TaskStore},
     trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent},
     worktree_store::{WorktreeStore, WorktreeStoreEvent},
@@ -904,6 +907,7 @@ pub enum SettingsObserverMode {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingsObserverEvent {
+    CustomizationUpdated(WorktreeId, Option<String>),
     LocalSettingsUpdated(Result<PathBuf, InvalidSettingsError>),
     LocalTasksUpdated(Result<PathBuf, InvalidSettingsError>),
     LocalDebugScenariosUpdated(Result<PathBuf, InvalidSettingsError>),
@@ -919,6 +923,8 @@ pub struct SettingsObserver {
     worktree_store: Entity<WorktreeStore>,
     project_id: u64,
     task_store: Entity<TaskStore>,
+    customizations: HashMap<WorktreeId, ProjectCustomization>,
+    customization_tasks: HashMap<WorktreeId, Task<()>>,
     pending_local_settings: HashMap<
         PathTrust,
         BTreeMap<(WorktreeId, Arc<RelPath>), HashMap<LocalSettingsKind, Option<String>>>,
@@ -938,6 +944,7 @@ pub struct SettingsObserver {
 impl SettingsObserver {
     pub fn init(client: &AnyProtoClient) {
         client.add_entity_message_handler(Self::handle_update_worktree_settings);
+        client.add_entity_message_handler(Self::handle_update_customization);
         client.add_entity_message_handler(Self::handle_update_user_settings);
     }
 
@@ -956,8 +963,17 @@ impl SettingsObserver {
                 cx.subscribe(
                     &trusted_worktrees,
                     move |settings_observer, _, e, cx| match e {
-                        TrustedWorktreesEvent::Trusted(_, trusted_paths) => {
+                        TrustedWorktreesEvent::Trusted(store, trusted_paths) => {
                             for trusted_path in trusted_paths {
+                                if *store == settings_observer.worktree_store.downgrade()
+                                    && let PathTrust::Worktree(id) = trusted_path
+                                    && let Some(worktree) = settings_observer
+                                        .worktree_store
+                                        .read(cx)
+                                        .worktree_for_id(*id, cx)
+                                {
+                                    settings_observer.reload_customization(&worktree, cx);
+                                }
                                 if let Some(pending_local_settings) = settings_observer
                                     .pending_local_settings
                                     .remove(trusted_path)
@@ -990,7 +1006,15 @@ impl SettingsObserver {
                                 }
                             }
                         }
-                        TrustedWorktreesEvent::Restricted(..) => {}
+                        TrustedWorktreesEvent::Restricted(store, paths) => {
+                            if *store == settings_observer.worktree_store.downgrade() {
+                                for path in paths {
+                                    if let PathTrust::Worktree(id) = path {
+                                        settings_observer.clear_customization(*id, cx);
+                                    }
+                                }
+                            }
+                        }
                     },
                 )
             });
@@ -1029,6 +1053,8 @@ impl SettingsObserver {
             worktree_store,
             task_store,
             mode: SettingsObserverMode::Local(fs.clone()),
+            customizations: HashMap::default(),
+            customization_tasks: HashMap::default(),
             downstream_client: None,
             _trusted_worktrees_watcher,
             pending_local_settings: HashMap::default(),
@@ -1064,6 +1090,13 @@ impl SettingsObserver {
         via_collab: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.subscribe(&worktree_store, |this, _, event, _| {
+            if let WorktreeStoreEvent::WorktreeRemoved(_, id) = event {
+                this.customization_tasks.remove(id);
+                this.customizations.remove(id);
+            }
+        })
+        .detach();
         let mut user_settings_watcher = None;
         if cx.try_global::<SettingsStore>().is_some() {
             if let Some(upstream_client) = upstream_client {
@@ -1092,6 +1125,8 @@ impl SettingsObserver {
             worktree_store,
             task_store,
             mode: SettingsObserverMode::Remote { via_collab },
+            customizations: HashMap::default(),
+            customization_tasks: HashMap::default(),
             downstream_client: None,
             project_id: REMOTE_SERVER_PROJECT_ID,
             _trusted_worktrees_watcher: None,
@@ -1161,6 +1196,143 @@ impl SettingsObserver {
 
     pub fn unshared(&mut self, _: &mut Context<Self>) {
         self.downstream_client = None;
+    }
+
+    pub fn customization(&self, id: WorktreeId) -> Option<&ProjectCustomization> {
+        self.customizations.get(&id)
+    }
+
+    fn reload_customization(&mut self, worktree: &Entity<Worktree>, cx: &mut Context<Self>) {
+        let SettingsObserverMode::Local(fs) = &self.mode else {
+            return;
+        };
+        let tree = worktree.read(cx);
+        let id = tree.id();
+        let Some(entry) = RelPath::from_unix_str(CUSTOMIZATION_PATH)
+            .log_err()
+            .and_then(|path| tree.entry_for_path(path))
+        else {
+            self.clear_customization(id, cx);
+            return;
+        };
+        if !entry.is_file() || !tree.is_visible() {
+            self.clear_customization(id, cx);
+            return;
+        }
+        let path = tree.absolutize(&entry.path);
+        if let Some(trust) = TrustedWorktrees::try_get_global(cx)
+            && !trust.update(cx, |trust, cx| {
+                trust.can_trust(&self.worktree_store, id, cx)
+            })
+        {
+            self.clear_customization(id, cx);
+            return;
+        }
+        let fs = fs.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let content = fs
+                .load(&path)
+                .await
+                .map_err(|error| format!("{path:?}: {error:#}"));
+            this.update(cx, |this, cx| {
+                this.apply_customization(id, content.map(Some), cx)
+            })
+            .log_err();
+        });
+        self.customization_tasks.insert(id, task);
+    }
+
+    fn clear_customization(&mut self, id: WorktreeId, cx: &mut Context<Self>) {
+        if self.customization_tasks.remove(&id).is_some() || self.customizations.contains_key(&id) {
+            self.apply_customization(id, Ok(None), cx);
+        }
+    }
+
+    fn apply_customization(
+        &mut self,
+        id: WorktreeId,
+        content: Result<Option<String>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        // Project customization belongs to the SSH client, never to collab guests.
+        if matches!(self.mode, SettingsObserverMode::Local(_))
+            && let Some(client) = &self.downstream_client
+            && !client.is_via_collab()
+        {
+            let (content, error) = match content {
+                Ok(content) => (content, None),
+                Err(error) => (None, Some(error)),
+            };
+            client
+                .send(proto::UpdateProjectCustomization {
+                    project_id: self.project_id,
+                    worktree_id: id.to_proto(),
+                    content,
+                    error,
+                })
+                .log_err();
+            return;
+        }
+        match content {
+            Ok(Some(source)) => {
+                let task = cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move { ProjectCustomization::parse(&source) })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        let error = match result {
+                            Ok(config) => {
+                                this.customizations.insert(id, config);
+                                None
+                            }
+                            Err(error) => Some(format!("{error:#}")),
+                        };
+                        cx.emit(SettingsObserverEvent::CustomizationUpdated(id, error));
+                    })
+                    .log_err();
+                });
+                self.customization_tasks.insert(id, task);
+            }
+            Ok(None) => {
+                self.customization_tasks.remove(&id);
+                self.customizations.remove(&id);
+                cx.emit(SettingsObserverEvent::CustomizationUpdated(id, None));
+            }
+            Err(error) => {
+                self.customization_tasks.remove(&id);
+                self.customizations.entry(id).or_default();
+                cx.emit(SettingsObserverEvent::CustomizationUpdated(id, Some(error)));
+            }
+        }
+    }
+
+    async fn handle_update_customization(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::UpdateProjectCustomization>,
+        mut cx: AsyncApp,
+    ) -> anyhow::Result<()> {
+        this.update(&mut cx, |this, cx| {
+            if matches!(
+                this.mode,
+                SettingsObserverMode::Remote { via_collab: false }
+            ) {
+                let payload = envelope.payload;
+                let id = WorktreeId::from_proto(payload.worktree_id);
+                if this
+                    .worktree_store
+                    .read(cx)
+                    .worktree_for_id(id, cx)
+                    .is_some()
+                {
+                    this.apply_customization(
+                        id,
+                        payload.error.map_or(Ok(payload.content), Err),
+                        cx,
+                    );
+                }
+            }
+        });
+        Ok(())
     }
 
     async fn handle_update_worktree_settings(
@@ -1238,6 +1410,8 @@ impl SettingsObserver {
                 })
                 .detach(),
             WorktreeStoreEvent::WorktreeRemoved(_, worktree_id) => {
+                self.customization_tasks.remove(worktree_id);
+                self.customizations.remove(worktree_id);
                 if cx
                     .global::<SettingsStore>()
                     .has_local_settings(*worktree_id, cx)
@@ -1260,9 +1434,13 @@ impl SettingsObserver {
         let SettingsObserverMode::Local(fs) = &self.mode else {
             return;
         };
-
+        let mut customization_changed = false;
         let mut settings_contents = Vec::new();
         for (path, _, change) in changes.iter() {
+            if path.as_unix_str() == CUSTOMIZATION_PATH {
+                customization_changed = true;
+                continue;
+            }
             let (settings_dir, kind) = if path.ends_with(local_settings_file_relative_path()) {
                 let settings_dir = path
                     .ancestors()
@@ -1406,6 +1584,9 @@ impl SettingsObserver {
             });
         }
 
+        if customization_changed {
+            self.reload_customization(worktree, cx);
+        }
         if settings_contents.is_empty() {
             return;
         }

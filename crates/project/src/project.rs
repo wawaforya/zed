@@ -4,6 +4,7 @@ pub mod bookmark_store;
 pub mod buffer_store;
 pub mod color_extractor;
 pub mod context_server_store;
+pub mod customization;
 pub mod debounced_delay;
 pub mod debugger;
 pub mod git_store;
@@ -384,6 +385,7 @@ pub enum Event {
     ActivateProjectPanel,
     WorktreeAdded(WorktreeId),
     WorktreeOrderChanged,
+    CustomizationChanged(WorktreeId),
     WorktreeRemoved(WorktreeId),
     WorktreeUpdatedEntries(WorktreeId, UpdatedEntriesSet),
     WorktreeUpdatedRootRepoCommonDir(WorktreeId),
@@ -2323,6 +2325,15 @@ impl Project {
     }
 
     #[inline]
+    pub fn customization<'a>(
+        &self,
+        worktree_id: WorktreeId,
+        cx: &'a App,
+    ) -> Option<&'a customization::ProjectCustomization> {
+        self.settings_observer.read(cx).customization(worktree_id)
+    }
+
+    #[inline]
     pub fn worktree_store(&self) -> Entity<WorktreeStore> {
         self.worktree_store.clone()
     }
@@ -4017,6 +4028,19 @@ impl Project {
         cx: &mut Context<Self>,
     ) {
         match event {
+            SettingsObserverEvent::CustomizationUpdated(worktree_id, error) => {
+                let notification_id = format!("project-customization-{worktree_id:?}").into();
+                if let Some(error) = error {
+                    cx.emit(Event::Toast {
+                        notification_id,
+                        link: None,
+                        message: format!("Failed to load .zed/customization.toml: {error}"),
+                    });
+                } else {
+                    cx.emit(Event::HideToast { notification_id });
+                    cx.emit(Event::CustomizationChanged(*worktree_id));
+                }
+            }
             SettingsObserverEvent::LocalSettingsUpdated(result) => match result {
                 Err(InvalidSettingsError::LocalSettings { message, path }) => {
                     let message = format!("Failed to set local settings in {path:?}:\n{message}");
