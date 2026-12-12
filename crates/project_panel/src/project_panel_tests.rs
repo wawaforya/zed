@@ -11641,20 +11641,9 @@ fn click_project_entry(
         let (_, _, index) = panel
             .index_for_entry(entry_id, worktree_id)
             .expect("clicked entry should be visible");
-        let item_count = panel
-            .state
-            .visible_entries
-            .iter()
-            .map(|worktree| worktree.entries.len())
-            .sum::<usize>();
         let scroll = panel.scroll_handle.0.borrow();
         let bounds = scroll.base_handle.bounds();
-        let item_height = scroll
-            .last_item_size
-            .expect("project entries should be rendered")
-            .contents
-            .height
-            / item_count as f32;
+        let item_height = panel.entry_row_height().expect("project entries rendered");
         bounds.origin
             + scroll.base_handle.offset()
             + point(bounds.size.width / 2., item_height * (index as f32 + 0.5))
@@ -12677,6 +12666,52 @@ async fn test_context_menu_for_entry_in_right_docked_panel_opens_leftwards(
         );
         assert_eq!(context_menu.anchor, Some(Anchor::TopRight));
     });
+}
+
+#[gpui::test]
+async fn test_project_scroll_beyond_last_file(cx: &mut TestAppContext) {
+    use settings::ScrollBeyondLastFile;
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_files(200, DockSide::Left, cx).await;
+    for mode in [
+        ScrollBeyondLastFile::HalfPage,
+        ScrollBeyondLastFile::OnePage,
+        ScrollBeyondLastFile::Off,
+    ] {
+        panel.update(&mut cx, |_, cx| {
+            let mut settings = *ProjectPanelSettings::get_global(cx);
+            settings.scroll_beyond_last_file = mode;
+            ProjectPanelSettings::override_global(settings, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        panel.update(&mut cx, |panel, cx| {
+            let handle = &panel.scroll_handle;
+            let height = handle.viewport().size.height;
+            let row = panel.entry_row_height().expect("row height");
+            let space = handle.max_offset().y + height - row * 201;
+            let expected = (height * mode.page_fraction()).min(height - row);
+            assert!(
+                (space - expected).abs() <= row + px(0.1),
+                "{mode:?}: {space:?}"
+            );
+            handle.set_offset(point(px(0.), -handle.max_offset().y));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        if mode != ScrollBeyondLastFile::Off {
+            let area = cx
+                .debug_bounds("project-panel-blank-area")
+                .expect("blank area");
+            panel.read_with(&cx, |panel, _| {
+                let viewport = panel.scroll_handle.viewport();
+                assert!(viewport.contains(&area.center()), "{viewport:?} {area:?}");
+                assert!((area.bottom() - viewport.bottom()).abs() < px(1.));
+            });
+            cx.simulate_click(area.center(), gpui::Modifiers::none());
+            assert!(panel.read_with(&cx, |panel, _| panel.selection.is_none()));
+        }
+    }
 }
 
 #[gpui::test]
@@ -14130,9 +14165,7 @@ fn enter_file_drag_over_root(panel: &Entity<ProjectPanel>, window: &mut Window, 
         let panel = panel.read(cx);
         let scroll = panel.scroll_handle.0.borrow();
         let bounds = scroll.base_handle.bounds();
-        let item_size = scroll
-            .last_item_size
-            .expect("project entries were rendered");
+        let item_height = panel.entry_row_height().expect("project entries rendered");
         let item_count = panel
             .state
             .visible_entries
@@ -14140,7 +14173,6 @@ fn enter_file_drag_over_root(panel: &Entity<ProjectPanel>, window: &mut Window, 
             .map(|worktree| worktree.entries.len())
             .sum::<usize>();
         assert_eq!(item_count, 2);
-        let item_height = item_size.contents.height / item_count as f32;
         let position = bounds.origin + point(bounds.size.width / 2., item_height / 2.);
         let worktree = panel
             .project

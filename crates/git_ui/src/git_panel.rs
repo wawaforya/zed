@@ -1334,6 +1334,7 @@ pub struct GitPanel {
     pending_serialization: Task<()>,
     pub(crate) project: Entity<Project>,
     scroll_handle: UniformListScrollHandle,
+    scroll_space: ui::ListScrollSpace,
     max_width_item_index: Option<usize>,
     selected_entry: Option<usize>,
     marked_entries: HashSet<TreeKey>,
@@ -1784,6 +1785,7 @@ impl GitPanel {
                 single_tracked_entry: None,
                 project,
                 scroll_handle,
+                scroll_space: ui::ListScrollSpace::default(),
                 max_width_item_index: None,
                 selected_entry: None,
                 marked_entries: HashSet::default(),
@@ -8749,6 +8751,13 @@ impl GitPanel {
             }
             GitPanelViewMode::Flat => (false, self.visible_flat_entry_indices().len()),
         };
+        let layout = self.scroll_space.layout(
+            entry_count,
+            GitPanelSettings::get_global(cx)
+                .scroll_beyond_last_file
+                .page_fraction(),
+            cx,
+        );
         let repo = repo.downgrade();
         let show_checkbox = !self.is_branch_mode();
 
@@ -8769,14 +8778,15 @@ impl GitPanel {
                     .child(
                         uniform_list(
                             "entries",
-                            entry_count,
+                            layout.item_count(),
                             cx.processor(move |this, range: Range<usize>, window, cx| {
+                                let range = range.start..range.end.min(entry_count);
                                 let Some(repo) = repo.upgrade() else {
                                     return Vec::new();
                                 };
                                 let repo = repo.read(cx);
 
-                                let mut items = Vec::with_capacity(range.end - range.start);
+                                let mut items = Vec::with_capacity(range.len());
 
                                 let visible_flat_entry_indices =
                                     (matches!(this.view_mode, GitPanelViewMode::Flat)
@@ -8860,7 +8870,11 @@ impl GitPanel {
                         .group("entries")
                         .size_full()
                         .flex_grow_1()
-                        .with_width_from_item(self.max_width_item_index)
+                        .with_width_from_item(
+                            self.max_width_item_index
+                                .filter(|index| *index < entry_count),
+                        )
+                        .with_decoration(layout)
                         .track_scroll(&self.scroll_handle),
                     )
                     .on_mouse_down(
@@ -11366,6 +11380,43 @@ mod tests {
             })
             .expect("fake repository should exist");
         assert_eq!(commit_count, 0);
+    }
+
+    #[gpui::test]
+    async fn test_git_scroll_beyond_last_file(cx: &mut TestAppContext) {
+        use settings::ScrollBeyondLastFile;
+        let (test, mut cx) = setup_branch_mode_test(cx, Some("refs/remotes/origin/main")).await;
+        mount_git_panel(&test.workspace, &test.panel, &mut cx);
+        for mode in [
+            ScrollBeyondLastFile::HalfPage,
+            ScrollBeyondLastFile::OnePage,
+            ScrollBeyondLastFile::Off,
+        ] {
+            test.panel.update(&mut cx, |_, cx| {
+                let mut settings = GitPanelSettings::get_global(cx).clone();
+                settings.scroll_beyond_last_file = mode;
+                GitPanelSettings::override_global(settings, cx);
+                cx.notify();
+            });
+            draw_panel_frames(&mut cx);
+            test.panel.read_with(&cx, |panel, _| {
+                let scroll = panel.scroll_handle.0.borrow();
+                let size = scroll.last_item_size.expect("changes list");
+                let row = panel.scroll_space.row_height().expect("row height");
+                let entries = match &panel.view_mode {
+                    GitPanelViewMode::Flat => panel.visible_flat_entry_indices().len(),
+                    GitPanelViewMode::Tree(state) => state.logical_indices.len(),
+                };
+                let space = size.contents.height - row * entries;
+                let expected =
+                    (size.item.height * mode.page_fraction()).min(size.item.height - row);
+                assert!(
+                    (space - expected).abs() <= row + px(0.1),
+                    "{mode:?}: {space:?}"
+                );
+                assert!(panel.entries.get(entries).is_none());
+            });
+        }
     }
 
     #[gpui::test]

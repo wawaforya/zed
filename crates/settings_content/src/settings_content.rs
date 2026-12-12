@@ -997,10 +997,45 @@ pub struct GitPanelSettingsContent {
     /// Default: file_diff
     pub entry_primary_click_action: Option<GitPanelClickBehavior>,
 
+    /// How far to scroll past the last file in the changes list. Default: half_page.
+    pub scroll_beyond_last_file: Option<ScrollBeyondLastFile>,
+
     /// Whether the commit message editor is shown in the Git panel by default.
     ///
     /// Default: collapsed
     pub commit_editor: Option<GitPanelCommitEditor>,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollBeyondLastFile {
+    Off,
+    #[default]
+    HalfPage,
+    OnePage,
+}
+
+impl ScrollBeyondLastFile {
+    pub fn page_fraction(self) -> f32 {
+        match self {
+            Self::Off => 0.,
+            Self::HalfPage => 0.5,
+            Self::OnePage => 1.,
+        }
+    }
 }
 
 #[with_fallible_options]

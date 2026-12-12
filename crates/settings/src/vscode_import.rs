@@ -868,6 +868,7 @@ impl VsCodeSettings {
             hide_root: None,
             indent_guides: None,
             indent_size: None,
+            scroll_beyond_last_file: None,
             scrollbar: self.read_bool("workbench.list.horizontalScrolling").map(
                 |horizontal_scrolling| ProjectPanelScrollbarSettingsContent {
                     show: None,

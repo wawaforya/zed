@@ -5056,6 +5056,10 @@ Non-negative `integer` values
 
 This is separate from `project_panel.sticky_scroll`, which controls sticky folders in the Project Panel.
 
+### Scroll Beyond Last File
+
+Set `project_panel.scroll_beyond_last_file` and `git_panel.scroll_beyond_last_file` independently. Use `half_page` (default) to scroll the last file to the middle of the list, `one_page` to scroll it near the top, or `off` to stop at the bottom.
+
 ## Search
 
 - Description: Search options to enable by default when opening new project and buffer searches.
@@ -6662,6 +6666,7 @@ See [Changing Vim Mode Settings](../vim.md#changing-vim-mode-settings) for a mor
       "horizontal_scroll": true
     },
     "sticky_scroll": true,
+    "scroll_beyond_last_file": "half_page",
     "show_diagnostics": "all",
     "indent_guides": {
       "show": "always"
@@ -7298,6 +7303,7 @@ See the [debugger page](../debugger.md) for more information about debugging sup
     "diff_stats": true,
     "commit_title_max_length": 0,
     "entry_primary_click_action": "file_diff",
+    "scroll_beyond_last_file": "half_page",
     "commit_editor": "collapsed"
   }
 }
@@ -7322,6 +7328,7 @@ See the [debugger page](../debugger.md) for more information about debugging sup
 - `show_count_badge`: Whether to show a badge on the git panel icon with the count of uncommitted changes
 - `diff_stats`: Whether to show the addition/deletion change count next to each file in the git panel
 - `commit_title_max_length`: Maximum length of the commit message title before a warning is shown. Set to `0` to disable
+- `scroll_beyond_last_file`: Allow `half_page` (default), `one_page`, or `off` for trailing space in the changes and branch comparison lists. Commit history is unaffected.
 - `entry_primary_click_action`: Click a changed file to open its diff (`file_diff`, the default), the project diff (`project_diff`), or the source file (`view_file`). Alt-click always opens the source file. Single-file diffs and source files opened this way use preview tabs when `preview_tabs.enabled` is true.
 
 ## Git Worktree Directory
