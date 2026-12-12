@@ -85,6 +85,10 @@ Owns the embedded read-only commit diff:
 
 Opening a commit or file in a separate tab continues to call the existing `CommitView::open` API. `CommitView` itself is not embedded or modified.
 
+### `git_graph_next_search.rs`
+
+Owns the inline `DiffSearch` input, options, match count, navigation, and pending searches. It uses the embedded `SplittableEditor` through `SearchableItem`, not the pane's `BufferSearchBar`. Each request targets the current editor side, split mode, and content revision. Changing the query cancels the previous request; switching sides or replacing excerpts also clears stale highlights and runs the current query again.
+
 ## Layout behavior
 
 Opening from the Title Bar initially selects `Current`, which follows HEAD across branch checkouts and also works when detached. `Current · <branch>` and `All Branches` are pinned above concrete branches in the filter picker. Selecting a concrete branch fixes the history to that branch without checking it out. The Graph column starts hidden. Selecting `All Branches` in the picker shows all branches and restores the Graph column; there is no separate clear button. File History retains its path filter and has no Graph column. Empty repositories open without a branch filter.
@@ -140,6 +144,14 @@ The embedded diff keeps a stable `SplittableEditor` for the lifetime of the grap
 
 File statistics appear in the changed-file list, not in the diff header. The Open File button next to Toggle Soft Wrap opens the working-tree file at the displayed path, not a historical snapshot. It is disabled when that path does not resolve to a file in the project.
 
+## Search in File
+
+With focus in a text diff, press Ctrl+F (Cmd+F on macOS) or click the magnifying glass. A single-line field appears between the path and the actions in the diff header. It has its own case, whole-word, and regex options, initialized from the editor search settings. The counter shows the current match and total, or an invalid expression indicator with an error tooltip. There is no replacement mode.
+
+Enter and Shift+Enter navigate matches, Tab returns to the diff without dismissing the field, and Escape in the field closes it and clears highlights. In Vim and Helix normal mode, `/` and `?` start forward and backward searches. Enter confirms and returns to the diff; `n` and `N` repeat in the same or opposite direction while the search is open.
+
+Unified searches include deleted text. Split searches follow the focused side. Show Changes Only limits matches to the displayed excerpts, including context; Show All Lines extends the search to the whole file. Neither the commit filter nor the pane search query is changed.
+
 ## Show All Lines
 
 Show Changes Only sets the current file's excerpts to its diff hunk ranges with the configured context line count.
@@ -163,7 +175,7 @@ The first version does not restore Git Graph Next tabs or split ratios after res
 - `crates/git_ui/src/git_graph.rs`: route contextual File History actions to Next while preserving official Graph actions
 - `crates/title_bar/src/title_bar.rs`: render the Git Graph Next button whenever Git controls are available and dispatch the Next action
 
-No default keymap changes are required.
+The default keymaps scope the input bindings to `GitGraphNextDiffSearch`. Vim and Helix search bindings are scoped to editors in `GitGraphNextDiff`.
 
 ## Acceptance criteria
 
@@ -178,3 +190,4 @@ No default keymap changes are required.
 9. Show All Lines displays Git diff markers in the vertical scrollbar.
 10. Stale asynchronous results cannot replace the currently selected commit or file.
 11. Existing official Git Graph, Commit View, and Editor behavior remains unchanged.
+12. Search in File follows the active diff side and excerpts without opening or changing the pane search bar.

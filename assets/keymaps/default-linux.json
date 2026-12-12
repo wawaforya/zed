@@ -1673,6 +1673,15 @@
     },
   },
   {
+    "context": "GitGraphNextDiffSearch > Editor",
+    "bindings": {
+      "enter": "search::SelectNextMatch",
+      "shift-enter": "search::SelectPreviousMatch",
+      "escape": "buffer_search::Dismiss",
+      "tab": "buffer_search::FocusEditor",
+    },
+  },
+  {
     "context": "SkillCreator",
     "bindings": {
       "ctrl-w": "workspace::CloseWindow",

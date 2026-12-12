@@ -49,6 +49,7 @@ mod diff_multibuffer;
 pub mod git_graph;
 pub mod git_graph_next;
 mod git_graph_next_diff;
+mod git_graph_next_search;
 pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;

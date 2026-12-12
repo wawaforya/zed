@@ -1131,6 +1131,15 @@
     },
   },
   {
+    "context": "GitGraphNextDiff > Editor && VimControl && !menu",
+    "bindings": {
+      "/": "git_graph_next::SearchForward",
+      "?": "git_graph_next::SearchBackward",
+      "n": "search::SelectNextMatch",
+      "shift-n": "search::SelectPreviousMatch",
+    },
+  },
+  {
     "context": "GitGraph && !GitGraphSearchBar",
     "bindings": {
       "j": "vim::MenuSelectNext",
