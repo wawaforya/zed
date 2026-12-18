@@ -1695,6 +1695,16 @@ struct DispatchingKeystrokes {
     task: Option<Shared<Task<()>>>,
 }
 
+#[derive(Clone)]
+pub struct CenterTab {
+    pub id: SharedString,
+    pub title: SharedString,
+    pub icon: IconName,
+    pub status: Option<Icon>,
+    pub timestamp: Option<usize>,
+    pub activate: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
 /// Collects everything project-related for a certain window opened.
 /// In some way, is a counterpart of a window, as the [`WindowHandle`] could be downcast into `Workspace`.
 ///
@@ -1709,6 +1719,8 @@ pub struct Workspace {
     zoomed_position: Option<DockPosition>,
     maximized_pane: Option<WeakEntity<Pane>>,
     center: PaneGroup,
+    center_header: Option<AnyView>,
+    center_tab_provider: Option<Box<dyn Fn(&App) -> Vec<CenterTab>>>,
     left_dock: Entity<Dock>,
     bottom_dock: Entity<Dock>,
     right_dock: Entity<Dock>,
@@ -2230,6 +2242,8 @@ impl Workspace {
             maximized_pane: None,
             previous_dock_drag_coordinates: None,
             center,
+            center_header: None,
+            center_tab_provider: None,
             panes: vec![center_pane.clone()],
             panes_by_item: Default::default(),
             active_pane: center_pane.clone(),
@@ -3367,7 +3381,7 @@ impl Workspace {
             pane,
             mode,
             window,
-            &mut |history, cx| history.pop(mode, cx),
+            &mut |history, cx| history.pop_target(mode, cx),
             cx,
         )
     }
@@ -3383,7 +3397,7 @@ impl Workspace {
             pane,
             NavigationMode::Normal,
             window,
-            &mut |history, _cx| history.pop_tag(mode),
+            &mut |history, _cx| history.pop_tag(mode).map(NavigationTarget::Item),
             cx,
         )
     }
@@ -3393,15 +3407,23 @@ impl Workspace {
         pane: WeakEntity<Pane>,
         mode: NavigationMode,
         window: &mut Window,
-        cb: &mut dyn FnMut(&mut NavHistory, &mut App) -> Option<NavigationEntry>,
+        cb: &mut dyn FnMut(&mut NavHistory, &mut App) -> Option<NavigationTarget>,
         cx: &mut Context<Workspace>,
     ) -> Task<Result<()>> {
         let to_load = if let Some(pane) = pane.upgrade() {
             pane.update(cx, |pane, cx| {
                 window.focus(&pane.focus_handle(cx), cx);
                 loop {
-                    // Retrieve the weak item handle from the history.
-                    let entry = cb(pane.nav_history_mut(), cx)?;
+                    let entry = match cb(pane.nav_history_mut(), cx)? {
+                        NavigationTarget::Item(entry) => entry,
+                        NavigationTarget::Alternate(location) => {
+                            if pane.restore_alternate(location, mode, window, cx) {
+                                break None;
+                            }
+                            continue;
+                        }
+                    };
+                    let was_alternate = pane.alternate_content().is_some();
 
                     // If the item is still present in this pane, then activate it.
                     if let Some(index) = entry
@@ -3414,7 +3436,8 @@ impl Workspace {
                         pane.activate_item(index, true, true, window, cx);
                         pane.nav_history_mut().set_mode(NavigationMode::Normal);
 
-                        let mut navigated = prev_active_item_index != pane.active_item_index();
+                        let mut navigated =
+                            was_alternate || prev_active_item_index != pane.active_item_index();
                         if let Some(data) = entry.data {
                             navigated |= pane.active_item()?.navigate(data, window, cx);
                         }
@@ -3450,7 +3473,7 @@ impl Workspace {
                     Ok((project_entry_id, build_item)) => {
                         let prev_active_item_id = pane.update(cx, |pane, _| {
                             pane.nav_history_mut().set_mode(mode);
-                            pane.active_item().map(|p| p.item_id())
+                            pane.active_item().filter(|_| pane.alternate_content().is_none()).map(|p| p.item_id())
                         })?;
 
                         pane.update_in(cx, |pane, window, cx| {
@@ -3477,7 +3500,7 @@ impl Workspace {
                         if let Some(abs_path) = abs_path {
                             let prev_active_item_id = pane.update(cx, |pane, _| {
                                 pane.nav_history_mut().set_mode(mode);
-                                pane.active_item().map(|p| p.item_id())
+                                pane.active_item().filter(|_| pane.alternate_content().is_none()).map(|p| p.item_id())
                             })?;
                             let open_by_abs_path = workspace.update_in(cx, |workspace, window, cx| {
                                 workspace.open_abs_path(abs_path.clone(), OpenOptions { visible: Some(OpenVisible::None), ..Default::default() }, window, cx)
@@ -9340,6 +9363,22 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn set_center_tab_provider(&mut self, provider: impl Fn(&App) -> Vec<CenterTab> + 'static) {
+        self.center_tab_provider = Some(Box::new(provider));
+    }
+
+    pub fn center_tabs(&self, cx: &App) -> Vec<CenterTab> {
+        self.center_tab_provider
+            .as_ref()
+            .map(|provider| provider(cx))
+            .unwrap_or_default()
+    }
+
+    pub fn set_center_header(&mut self, header: Option<AnyView>, cx: &mut Context<Self>) {
+        self.center_header = header;
+        cx.notify();
+    }
+
     /// Renders the center pane group wrapped in a `Main` landmark so assistive
     /// technology recognizes the editor as the main region and can navigate to
     /// it. While a screen reader is active the wrapper is also the focus target
@@ -9361,13 +9400,23 @@ impl Workspace {
                 this.track_focus(&self.region_focus_handles.editor)
             })
             .size_full()
-            .child(self.center.render(
-                self.zoomed.as_ref(),
-                self.maximized_pane.as_ref(),
-                render_cx,
-                window,
-                cx,
-            ))
+            .map(|region| {
+                let center = self.center.render(
+                    self.zoomed.as_ref(),
+                    self.maximized_pane.as_ref(),
+                    render_cx,
+                    window,
+                    cx,
+                );
+                if let Some(header) = &self.center_header {
+                    region
+                        .v_flex()
+                        .child(header.clone())
+                        .child(div().flex_1().min_h_0().child(center))
+                } else {
+                    region.child(center)
+                }
+            })
     }
 
     pub fn for_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
