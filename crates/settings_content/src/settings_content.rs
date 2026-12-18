@@ -472,6 +472,9 @@ pub struct SettingsContent {
     /// Control what info is collected by Zed.
     pub telemetry: Option<TelemetrySettingsContent>,
 
+    /// Persistent terminal sessions provided by Herdr.
+    pub herdr: Option<HerdrSettingsContent>,
+
     /// Configuration of the terminal in Zed.
     pub terminal: Option<TerminalSettingsContent>,
 
@@ -565,6 +568,19 @@ impl std::ops::DerefMut for FeatureFlagsMap {
     }
 }
 
+#[with_fallible_options]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct HerdrSettingsContent {
+    /// Enable Herdr sessions when `hc` is available on PATH. Defaults to true.
+    pub enabled: Option<bool>,
+    /// Minimum width of a Herdr terminal tab in logical pixels. Defaults to 100.
+    #[schemars(range(min = 1))]
+    pub min_tab_width: Option<u32>,
+    /// Maximum width of a Herdr terminal tab in logical pixels. Defaults to 280.
+    #[schemars(range(min = 1))]
+    pub max_tab_width: Option<u32>,
+}
+
 impl SettingsContent {
     pub fn languages_mut(&mut self) -> &mut HashMap<String, LanguageSettingsContent> {
         &mut self.project.all_languages.languages.0
@@ -579,7 +595,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
-        node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
+        node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, herdr, terminal,
         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
         instrumentation,
     },

@@ -8178,6 +8178,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "herdr"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel 2.5.0",
+ "base64 0.22.1",
+ "log",
+ "parking_lot",
+ "serde_json",
+ "smol",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -18612,10 +18627,12 @@ dependencies = [
  "editor",
  "futures 0.3.34",
  "gpui",
+ "herdr",
  "itertools 0.14.0",
  "language",
  "log",
  "menu",
+ "paths",
  "pretty_assertions",
  "project",
  "regex",
@@ -18629,12 +18646,14 @@ dependencies = [
  "settings",
  "shellexpand",
  "shlex 2.0.1",
+ "smol",
  "task",
  "terminal",
  "theme",
  "theme_settings",
  "ui",
  "util",
+ "which",
  "workspace",
  "zed_actions",
 ]

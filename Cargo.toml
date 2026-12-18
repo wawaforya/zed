@@ -96,6 +96,7 @@ members = [
     "crates/gpui_tokio",
     "crates/grammars",
     "crates/hang_telemetry",
+    "crates/herdr",
     "crates/html_to_markdown",
     "crates/http_client_tls",
     "crates/http_proxy",
@@ -362,6 +363,7 @@ gpui_tokio = { path = "crates/gpui_tokio" }
 gpui_util = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 grammars = { path = "crates/grammars" }
 hang_telemetry = { path = "crates/hang_telemetry" }
+herdr = { path = "crates/herdr" }
 html_to_markdown = { path = "crates/html_to_markdown" }
 http_client = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 http_client_tls = { path = "crates/http_client_tls" }

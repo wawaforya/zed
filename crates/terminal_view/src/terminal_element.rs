@@ -1277,7 +1277,8 @@ impl Element for TerminalElement {
                         .advance(font_id, font_pixels, 'm')
                         .unwrap()
                         .width;
-                    gutter = cell_width;
+                    let center_grid = self.terminal_view.read(cx).center_grid;
+                    gutter = if center_grid { px(0.) } else { cell_width };
 
                     let mut size = bounds.size;
                     size.width -= gutter;
@@ -1321,9 +1322,19 @@ impl Element for TerminalElement {
                         let padding = px(padding_device_px as f32 / scale_factor.max(1.0));
 
                         size.height = snapped_height;
-                        if should_anchor_to_bottom {
+                        if center_grid {
+                            origin.y += padding * 0.5;
+                        } else if should_anchor_to_bottom {
                             origin.y += padding;
                         }
+                    }
+
+                    let mut dimensions =
+                        TerminalBounds::new(px(line_height), cell_width, Bounds { origin, size });
+                    if center_grid {
+                        let width = cell_width * dimensions.num_columns() as f32;
+                        dimensions.bounds.origin.x += (size.width - width).max(px(0.)) * 0.5;
+                        dimensions.bounds.size.width = width;
                     }
 
                     // Snap to device pixels to avoid subpixel jitter while resizing.
@@ -1333,13 +1344,10 @@ impl Element for TerminalElement {
                     let snap_px = |value: Pixels| {
                         Pixels::from((f32::from(value) * scale_factor).floor() / scale_factor)
                     };
-                    origin.x = snap_px(origin.x);
-                    origin.y = snap_px(origin.y);
+                    dimensions.bounds.origin.x = snap_px(dimensions.bounds.origin.x);
+                    dimensions.bounds.origin.y = snap_px(dimensions.bounds.origin.y);
 
-                    (
-                        TerminalBounds::new(px(line_height), cell_width, Bounds { origin, size }),
-                        line_height,
-                    )
+                    (dimensions, line_height)
                 };
 
                 text_style.line_height = px(line_height_px).into();

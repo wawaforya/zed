@@ -1,3 +1,6 @@
+mod herdr_bar;
+mod herdr_connection;
+mod herdr_terminal;
 mod persistence;
 pub mod terminal_element;
 pub mod terminal_panel;
@@ -104,6 +107,8 @@ actions!(
 #[action(namespace = terminal)]
 pub struct RenameTerminal;
 
+pub use herdr_bar::init as init_herdr;
+
 pub fn init(cx: &mut App) {
     terminal_panel::init(cx);
 
@@ -146,6 +151,7 @@ pub struct TerminalView {
     /// rounded, terminal content isn't clipped.
     background_corner_radii: Option<Corners<Rems>>,
     content_top_padding: Rems,
+    center_grid: bool,
     read_only: bool,
     // Explicit override for whether workspace-specific context menu actions are shown.
     // When `None`, visibility is derived from `mode` (hidden for embedded terminals).
@@ -291,6 +297,7 @@ impl TerminalView {
             mode: TerminalMode::Standalone,
             background_corner_radii: None,
             content_top_padding: Rems::ZERO,
+            center_grid: false,
             read_only: false,
             show_workspace_actions: None,
             workspace_id,
@@ -1624,6 +1631,12 @@ impl Render for TerminalView {
                             window,
                             cx,
                         )
+                        .when(self.center_grid, |mut container| {
+                            // Mirror the actual reserved track, including when scrollbars are disabled.
+                            let padding = &mut container.style().padding;
+                            padding.left = padding.right;
+                            container
+                        })
                     }),
             )
             .children(self.context_menu.as_ref().map(|(menu, position, _)| {
@@ -3735,6 +3748,90 @@ mod tests {
             terminal.last_content().terminal_bounds.bounds
         });
         (bounds, draw_size)
+    }
+
+    #[gpui::test]
+    async fn centered_grid_balances_scrollbar_and_preserves_mouse_coordinates(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, workspace) = init_test(cx).await;
+        for show in [
+            settings::ShowScrollbar::Always,
+            settings::ShowScrollbar::Never,
+        ] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let terminal = settings.terminal.get_or_insert_default();
+                    terminal.scrollbar.get_or_insert_default().show = Some(show);
+                });
+            });
+            let terminal = cx.new(|cx| {
+                terminal::TerminalBuilder::new_display_only(
+                    CursorShape::default(),
+                    terminal::terminal_settings::AlternateScroll::On,
+                    None,
+                    0,
+                    cx.background_executor(),
+                    PathStyle::local(),
+                )
+                .subscribe(cx)
+            });
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                let mut view = TerminalView::new(
+                    terminal.clone(),
+                    workspace.downgrade(),
+                    None,
+                    project.downgrade(),
+                    window,
+                    cx,
+                );
+                view.center_grid = true;
+                view
+            });
+            for size in [
+                gpui::size(px(403.), px(201.)),
+                gpui::size(px(518.), px(259.)),
+            ] {
+                cx.simulate_resize(size);
+                cx.run_until_parked();
+                let grid = view.read_with(cx, |view, cx| view.terminal_bounds(cx));
+                let bounds = grid.bounds;
+                assert!((bounds.left() - (size.width - bounds.right())).abs() <= px(1.));
+                assert!((bounds.top() - (size.height - bounds.bottom())).abs() <= px(1.));
+                assert_eq!(
+                    bounds.size.width,
+                    grid.cell_width * grid.num_columns() as f32
+                );
+                assert_eq!(
+                    bounds.size.height,
+                    grid.line_height * grid.num_lines() as f32
+                );
+                if show == settings::ShowScrollbar::Always {
+                    assert!(bounds.left() >= px(14.));
+                } else {
+                    assert!(bounds.left() < grid.cell_width);
+                }
+            }
+            let grid = view.read_with(cx, |view, cx| view.terminal_bounds(cx));
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_output(b"\x1b[?1049hhello world", cx)
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                grid,
+                view.read_with(cx, |view, cx| view.terminal_bounds(cx))
+            );
+            let start =
+                grid.bounds.origin + gpui::point(grid.cell_width * 0.1, grid.line_height * 0.5);
+            let end = start + gpui::point(grid.cell_width * 5., px(0.));
+            cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_mouse_move(end, Some(MouseButton::Left), gpui::Modifiers::default());
+            cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::default());
+            cx.run_until_parked();
+            terminal.read_with(cx, |terminal, _| {
+                assert_eq!(terminal.selection_text(), Some("hello"))
+            });
+        }
     }
 
     #[gpui::test]

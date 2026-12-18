@@ -77,6 +77,91 @@ async fn test_open_with_prev_tab_selected_and_cycle_on_toggle_action(
 }
 
 #[gpui::test]
+async fn center_tabs_share_history_without_previewing_or_closing_sessions(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/root"), json!({"a.txt":"", "b.txt":""}))
+        .await;
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let first = open_buffer("a.txt", &workspace, cx).await;
+    let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+    workspace.update_in(cx, |workspace, window, cx| {
+        let alternate = cx.new(|cx| Editor::single_line(window, cx));
+        let timestamp = std::rc::Rc::new(std::cell::Cell::new(None));
+        let activate = {
+            let timestamp = timestamp.clone();
+            let pane = pane.clone();
+            std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                pane.update(cx, |pane, cx| {
+                    timestamp.set(Some(pane.next_activation_timestamp()));
+                    let focus = alternate.focus_handle(cx);
+                    pane.set_alternate_content(Some((alternate.clone().into(), focus.clone())), cx);
+                    focus.focus(window, cx);
+                });
+            })
+        };
+        activate(window, cx);
+        workspace.set_center_tab_provider(move |_| {
+            vec![CenterTab {
+                id: "session".into(),
+                title: "Review feature".into(),
+                icon: IconName::AiPi,
+                status: Some(Icon::new(IconName::Circle).color(Color::Success)),
+                timestamp: timestamp.get(),
+                activate: activate.clone(),
+            }]
+        });
+    });
+    cx.run_until_parked();
+    let linked = open_buffer("b.txt", &workspace, cx).await;
+    cx.simulate_modifiers_change(Modifiers::control());
+    let picker = open_tab_switcher(false, &workspace, cx);
+    picker.read_with(cx, |picker, _| {
+        assert_match_at_position(picker, 0, linked.boxed_clone());
+        assert_eq!(
+            picker.delegate.selected_item_id(),
+            Some(TabId::Center("session".into()))
+        );
+        assert_match_at_position(picker, 2, first);
+    });
+    cx.dispatch_action(CloseSelectedItem);
+    assert!(pane.read_with(cx, |pane, _| pane.alternate_content().is_none()));
+    cx.simulate_modifiers_change(Modifiers::none());
+    assert_tab_switcher_is_closed(workspace.clone(), cx);
+    assert!(pane.read_with(cx, |pane, _| pane.alternate_content().is_some()));
+
+    let picker = open_tab_switcher(false, &workspace, cx);
+    picker.read_with(cx, |picker, _| {
+        assert_match_selection(picker, 1, linked.boxed_clone())
+    });
+    cx.dispatch_action(menu::Cancel);
+    assert_tab_switcher_is_closed(workspace.clone(), cx);
+    assert!(pane.read_with(cx, |pane, _| pane.alternate_content().is_some()));
+
+    cx.simulate_modifiers_change(Modifiers::control());
+    open_tab_switcher(false, &workspace, cx);
+    cx.simulate_modifiers_change(Modifiers::none());
+    assert!(pane.read_with(cx, |pane, _| pane.alternate_content().is_none()));
+    let picker = open_tab_switcher(true, &workspace, cx);
+    picker.update_in(cx, |picker, window, cx| {
+        picker.set_query("review", window, cx)
+    });
+    cx.run_until_parked();
+    picker.read_with(cx, |picker, _| {
+        assert_eq!(picker.delegate.matches.len(), 1);
+        assert_eq!(
+            picker.delegate.selected_item_id(),
+            Some(TabId::Center("session".into()))
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_open_with_last_tab_selected(cx: &mut gpui::TestAppContext) {
     let app_state = init_test(cx);
 
@@ -371,7 +456,7 @@ fn assert_match_at_position(
         .matches
         .get(match_index)
         .unwrap_or_else(|| panic!("Tab Switcher has no match for index {match_index}"));
-    assert_eq!(match_item.item.item_id(), expected_item.item_id());
+    assert_eq!(match_item.id(), TabId::Item(expected_item.item_id()));
 }
 
 #[track_caller]
