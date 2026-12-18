@@ -96,6 +96,7 @@ members = [
     "crates/gpui_tokio",
     "crates/grammars",
     "crates/hang_telemetry",
+    "crates/herdr",
     "crates/html_to_markdown",
     "crates/http_client_tls",
     "crates/http_proxy",
@@ -358,6 +359,7 @@ google_ai = { path = "crates/google_ai" }
 gpui_tokio = { path = "crates/gpui_tokio" }
 grammars = { path = "crates/grammars" }
 hang_telemetry = { path = "crates/hang_telemetry" }
+herdr = { path = "crates/herdr" }
 html_to_markdown = { path = "crates/html_to_markdown" }
 http_client_tls = { path = "crates/http_client_tls" }
 http_proxy = { path = "crates/http_proxy" }

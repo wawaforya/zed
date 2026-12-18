@@ -6357,6 +6357,7 @@ mod tests {
                 "git_picker",
                 "go_to_line",
                 "guid",
+                "herdr",
                 "highlights_tree_view",
                 "icon_theme_selector",
                 "image_viewer",

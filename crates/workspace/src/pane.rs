@@ -408,6 +408,8 @@ pub struct Pane {
     zoomed: bool,
     was_focused: bool,
     active_item_index: usize,
+    alternate_content: Option<(gpui::AnyView, FocusHandle)>,
+    last_alternate: Option<(usize, AlternateLocation)>,
     preview_item_id: Option<EntityId>,
     last_focus_handle_by_item: HashMap<EntityId, WeakFocusHandle>,
     nav_history: NavHistory,
@@ -471,9 +473,9 @@ pub struct NavHistory(Arc<Mutex<NavHistoryState>>);
 #[derive(Clone)]
 struct NavHistoryState {
     mode: NavigationMode,
-    backward_stack: VecDeque<NavigationEntry>,
-    forward_stack: VecDeque<NavigationEntry>,
-    closed_stack: VecDeque<NavigationEntry>,
+    backward_stack: VecDeque<NavigationTarget>,
+    forward_stack: VecDeque<NavigationTarget>,
+    closed_stack: VecDeque<NavigationTarget>,
     tag_stack: VecDeque<TagStackEntry>,
     tag_stack_pos: usize,
     paths_by_item: HashMap<EntityId, (ProjectPath, Option<PathBuf>)>,
@@ -498,6 +500,32 @@ pub enum TagNavigationMode {
     #[default]
     Older,
     Newer,
+}
+
+#[derive(Clone)]
+pub struct AlternateLocation {
+    pub id: SharedString,
+    // The pane and workspace may already be borrowed while walking history.
+    pub restore: Arc<
+        dyn Fn(&Entity<Pane>, usize, &mut Window, &mut App) -> Option<(gpui::AnyView, FocusHandle)>
+            + Send
+            + Sync,
+    >,
+}
+
+#[derive(Clone)]
+pub(crate) enum NavigationTarget {
+    Item(NavigationEntry),
+    Alternate(AlternateLocation),
+}
+
+impl NavigationTarget {
+    fn item(&self) -> Option<&NavigationEntry> {
+        match self {
+            Self::Item(entry) => Some(entry),
+            Self::Alternate(_) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -576,6 +604,8 @@ impl Pane {
             was_focused: false,
             zoomed: false,
             active_item_index: 0,
+            alternate_content: None,
+            last_alternate: None,
             preview_item_id: None,
             max_tabs,
             use_max_tabs,
@@ -671,7 +701,9 @@ impl Pane {
     fn focus_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.was_focused {
             self.was_focused = true;
-            self.update_history(self.active_item_index);
+            if self.alternate_content.is_none() {
+                self.update_history(self.active_item_index);
+            }
             if !self.suppress_scroll && self.items.get(self.active_item_index).is_some() {
                 self.update_active_tab(self.active_item_index);
             }
@@ -682,6 +714,13 @@ impl Pane {
         self.toolbar.update(cx, |toolbar, cx| {
             toolbar.focus_changed(true, window, cx);
         });
+
+        if let Some((_, focus)) = &self.alternate_content {
+            if self.focus_handle.is_focused(window) {
+                focus.focus(window, cx);
+            }
+            return;
+        }
 
         if let Some(active_item) = self.active_item() {
             if self.focus_handle.is_focused(window) {
@@ -811,12 +850,101 @@ impl Pane {
         cx.notify();
     }
 
+    pub fn set_alternate_content(
+        &mut self,
+        content: Option<(gpui::AnyView, FocusHandle)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.alternate_content.is_some() && content.is_none() {
+            self.update_history(self.active_item_index);
+        }
+        self.last_alternate = None;
+        self.alternate_content = content;
+        cx.notify();
+    }
+
+    fn leave_alternate(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.alternate_content.take().is_none() {
+            return false;
+        }
+        if let Some((_, location)) = &self.last_alternate {
+            self.nav_history
+                .push_target(NavigationTarget::Alternate(location.clone()), cx);
+        }
+        true
+    }
+
+    pub fn show_alternate(
+        &mut self,
+        location: AlternateLocation,
+        timestamp: usize,
+        content: (gpui::AnyView, FocusHandle),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.leave_alternate(cx)
+            && !matches!(self.nav_history.mode(), NavigationMode::ClosingItem)
+            && let Some(item) = self.active_item()
+        {
+            item.deactivated(window, cx);
+        }
+        self.last_alternate = Some((timestamp, location));
+        content.1.focus(window, cx);
+        self.alternate_content = Some(content);
+        cx.notify();
+    }
+
+    pub(crate) fn restore_alternate(
+        &mut self,
+        location: AlternateLocation,
+        mode: NavigationMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.alternate_content.is_some()
+            && self
+                .last_alternate
+                .as_ref()
+                .is_some_and(|(_, current)| current.id == location.id)
+        {
+            return false;
+        }
+        let timestamp = self.next_activation_timestamp();
+        let Some(content) = (location.restore)(&cx.entity(), timestamp, window, cx) else {
+            return false;
+        };
+        if matches!(mode, NavigationMode::ClosingItem) {
+            // Closing bypasses the navigation stack. Don't leave a back step to the current view.
+            let mut state = self.nav_history.0.lock();
+            if let Some(NavigationTarget::Alternate(previous)) = state.backward_stack.back()
+                && previous.id == location.id
+            {
+                state.backward_stack.pop_back();
+                state.did_update(cx);
+            }
+        }
+        let previous_mode = self.nav_history.mode();
+        self.nav_history.set_mode(mode);
+        self.show_alternate(location, timestamp, content, window, cx);
+        self.nav_history.set_mode(previous_mode);
+        true
+    }
+
+    pub fn alternate_content(&self) -> Option<&gpui::AnyView> {
+        self.alternate_content.as_ref().map(|(view, _)| view)
+    }
+
     pub fn active_item_index(&self) -> usize {
         self.active_item_index
     }
 
     pub fn is_active_item_pinned(&self) -> bool {
         self.is_tab_pinned(self.active_item_index)
+    }
+
+    pub fn next_activation_timestamp(&self) -> usize {
+        self.next_activation_timestamp
+            .fetch_add(1, Ordering::SeqCst)
     }
 
     pub fn activation_history(&self) -> &[ActivationHistoryEntry] {
@@ -1478,16 +1606,41 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.update_history(index);
+        self.show_item(index, activate_pane, focus_item, window, cx);
+    }
+
+    pub fn preview_switcher_item(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Preview must neither disconnect the current alternate view nor change MRU order.
+        if self.alternate_content.is_none() && index != self.active_item_index {
+            self.show_item(index, false, false, window, cx);
+        }
+    }
+
+    fn show_item(
+        &mut self,
+        index: usize,
+        activate_pane: bool,
+        focus_item: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use NavigationMode::{GoingBack, GoingForward};
         if index < self.items.len() {
+            let was_alternate = self.leave_alternate(cx);
             let prev_active_item_ix = mem::replace(&mut self.active_item_index, index);
-            if (prev_active_item_ix != self.active_item_index
-                || matches!(self.nav_history.mode(), GoingBack | GoingForward))
+            if !was_alternate
+                && (prev_active_item_ix != self.active_item_index
+                    || matches!(self.nav_history.mode(), GoingBack | GoingForward))
                 && let Some(prev_item) = self.items.get(prev_active_item_ix)
             {
                 prev_item.deactivated(window, cx);
             }
-            self.update_history(index);
             self.update_toolbar(window, cx);
             self.update_status_bar(window, cx);
 
@@ -1519,9 +1672,7 @@ impl Pane {
                 .retain(|entry| entry.entity_id != newly_active_item.item_id());
             self.activation_history.push(ActivationHistoryEntry {
                 entity_id: newly_active_item.item_id(),
-                timestamp: self
-                    .next_activation_timestamp
-                    .fetch_add(1, Ordering::SeqCst),
+                timestamp: self.next_activation_timestamp(),
             });
         }
     }
@@ -2133,7 +2284,7 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let activate_on_close = &ItemSettings::get_global(cx).activate_on_close;
+        let activate_on_close = ItemSettings::get_global(cx).activate_on_close;
         self.activation_history
             .retain(|entry| entry.entity_id != self.items[item_index].item_id());
 
@@ -2141,11 +2292,25 @@ impl Pane {
             self.pinned_tab_count -= 1;
         }
         if item_index == self.active_item_index {
+            let should_activate = activate_pane || self.has_focus(window, cx);
+            if self.alternate_content.is_none()
+                && should_activate
+                && close_pane_if_empty
+                && focus_on_pane_if_closed.is_none()
+                && (self.items.len() == 1 || matches!(activate_on_close, ActivateOnClose::History))
+                && let Some((timestamp, location)) = &self.last_alternate
+                && self
+                    .activation_history
+                    .last()
+                    .is_none_or(|entry| entry.timestamp < *timestamp)
+            {
+                self.restore_alternate(location.clone(), NavigationMode::ClosingItem, window, cx);
+            }
             let left_neighbour_index = || item_index.min(self.items.len()).saturating_sub(1);
             let index_to_activate = match activate_on_close {
                 ActivateOnClose::History => self
                     .activation_history
-                    .pop()
+                    .last()
                     .and_then(|last_activated_item| {
                         self.items.iter().enumerate().find_map(|(index, item)| {
                             (item.item_id() == last_activated_item.entity_id).then_some(index)
@@ -2168,8 +2333,9 @@ impl Pane {
                 }
             };
 
-            let should_activate = activate_pane || self.has_focus(window, cx);
-            if self.items.len() == 1 && should_activate {
+            if self.alternate_content.is_some() {
+                self.active_item_index = index_to_activate;
+            } else if self.items.len() == 1 && should_activate {
                 self.focus_handle.focus(window, cx);
             } else {
                 self.activate_item(
@@ -2185,7 +2351,7 @@ impl Pane {
         let item = self.items.remove(item_index);
 
         cx.emit(Event::RemovedItem { item: item.clone() });
-        if self.items.is_empty() {
+        if self.items.is_empty() && self.alternate_content.is_none() {
             item.deactivated(window, cx);
             if close_pane_if_empty {
                 self.update_toolbar(window, cx);
@@ -2555,7 +2721,9 @@ impl Pane {
     }
 
     pub fn focus_active_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(active_item) = self.active_item() {
+        if let Some((_, focus)) = &self.alternate_content {
+            window.focus(focus, cx);
+        } else if let Some(active_item) = self.active_item() {
             let focus_handle = active_item.item_focus_handle(cx);
             window.focus(&focus_handle, cx);
         }
@@ -2860,7 +3028,7 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> impl IntoElement + use<> {
-        let is_active = ix == self.active_item_index;
+        let is_active = self.alternate_content.is_none() && ix == self.active_item_index;
         let is_preview = self
             .preview_item_id
             .map(|id| id == item.item_id())
@@ -4428,7 +4596,7 @@ impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("Pane");
-        if self.active_item().is_none() {
+        if self.active_item().is_none() && self.alternate_content.is_none() {
             key_context.add("EmptyPane");
         }
 
@@ -4609,9 +4777,11 @@ impl Render for Pane {
                     cx.propagate();
                 }
             }))
-            .when(self.active_item().is_some() && display_tab_bar, |pane| {
-                pane.child((self.render_tab_bar.clone())(self, window, cx))
-            })
+            .when(
+                display_tab_bar
+                    && (self.active_item().is_some() || self.alternate_content.is_some()),
+                |pane| pane.child((self.render_tab_bar.clone())(self, window, cx)),
+            )
             .child({
                 let has_worktrees = project.read(cx).visible_worktrees(cx).next().is_some();
                 // main content
@@ -4626,7 +4796,12 @@ impl Render for Pane {
                         div.on_drag_move::<ExternalPaths>(cx.listener(Self::handle_drag_move))
                     })
                     .map(|div| {
-                        if let Some(item) = self.active_item() {
+                        if let Some((content, _)) = &self.alternate_content {
+                            div.id("pane_placeholder")
+                                .size_full()
+                                .overflow_hidden()
+                                .child(content.clone())
+                        } else if let Some(item) = self.active_item() {
                             div.id("pane_placeholder")
                                 .v_flex()
                                 .size_full()
@@ -4816,6 +4991,7 @@ impl NavHistory {
             .iter()
             .chain(borrowed_history.backward_stack.iter())
             .chain(borrowed_history.closed_stack.iter())
+            .filter_map(NavigationTarget::item)
             .for_each(|entry| {
                 if let Some(project_and_abs_path) =
                     borrowed_history.paths_by_item.get(&entry.item.id())
@@ -4868,6 +5044,17 @@ impl NavHistory {
     }
 
     pub fn pop(&mut self, mode: NavigationMode, cx: &mut App) -> Option<NavigationEntry> {
+        match self.pop_target(mode, cx)? {
+            NavigationTarget::Item(entry) => Some(entry),
+            NavigationTarget::Alternate(_) => None,
+        }
+    }
+
+    pub(crate) fn pop_target(
+        &mut self,
+        mode: NavigationMode,
+        cx: &mut App,
+    ) -> Option<NavigationTarget> {
         let mut state = self.0.lock();
         let entry = match mode {
             NavigationMode::Normal | NavigationMode::Disabled | NavigationMode::ClosingItem => {
@@ -4892,75 +5079,52 @@ impl NavHistory {
         row: Option<u32>,
         cx: &mut App,
     ) {
+        self.push_target(
+            NavigationTarget::Item(NavigationEntry {
+                item,
+                data: data.map(|data| Arc::new(data) as Arc<dyn Any + Send + Sync>),
+                timestamp: 0,
+                is_preview,
+                row,
+            }),
+            cx,
+        );
+    }
+
+    fn push_target(&mut self, mut target: NavigationTarget, cx: &mut App) {
         let state = &mut *self.0.lock();
-        let new_item_id = item.id();
-
-        let is_same_location =
-            |entry: &NavigationEntry| entry.item.id() == new_item_id && entry.row == row;
-
-        match state.mode {
-            NavigationMode::Disabled => {}
-            NavigationMode::Normal | NavigationMode::ReopeningClosedItem => {
-                state
-                    .backward_stack
-                    .retain(|entry| !is_same_location(entry));
-
-                if state.backward_stack.len() >= MAX_NAVIGATION_HISTORY_LEN {
-                    state.backward_stack.pop_front();
-                }
-                state.backward_stack.push_back(NavigationEntry {
-                    item,
-                    data: data.map(|data| Arc::new(data) as Arc<dyn Any + Send + Sync>),
-                    timestamp: state.next_timestamp.fetch_add(1, Ordering::SeqCst),
-                    is_preview,
-                    row,
-                });
-                state.forward_stack.clear();
-            }
-            NavigationMode::GoingBack => {
-                state.forward_stack.retain(|entry| !is_same_location(entry));
-
-                if state.forward_stack.len() >= MAX_NAVIGATION_HISTORY_LEN {
-                    state.forward_stack.pop_front();
-                }
-                state.forward_stack.push_back(NavigationEntry {
-                    item,
-                    data: data.map(|data| Arc::new(data) as Arc<dyn Any + Send + Sync>),
-                    timestamp: state.next_timestamp.fetch_add(1, Ordering::SeqCst),
-                    is_preview,
-                    row,
-                });
-            }
-            NavigationMode::GoingForward => {
-                state
-                    .backward_stack
-                    .retain(|entry| !is_same_location(entry));
-
-                if state.backward_stack.len() >= MAX_NAVIGATION_HISTORY_LEN {
-                    state.backward_stack.pop_front();
-                }
-                state.backward_stack.push_back(NavigationEntry {
-                    item,
-                    data: data.map(|data| Arc::new(data) as Arc<dyn Any + Send + Sync>),
-                    timestamp: state.next_timestamp.fetch_add(1, Ordering::SeqCst),
-                    is_preview,
-                    row,
-                });
-            }
-            NavigationMode::ClosingItem if is_preview => return,
-            NavigationMode::ClosingItem => {
-                if state.closed_stack.len() >= MAX_NAVIGATION_HISTORY_LEN {
-                    state.closed_stack.pop_front();
-                }
-                state.closed_stack.push_back(NavigationEntry {
-                    item,
-                    data: data.map(|data| Arc::new(data) as Arc<dyn Any + Send + Sync>),
-                    timestamp: state.next_timestamp.fetch_add(1, Ordering::SeqCst),
-                    is_preview,
-                    row,
-                });
-            }
+        let closing = matches!(state.mode, NavigationMode::ClosingItem);
+        if closing && target.item().is_none_or(|entry| entry.is_preview) {
+            return;
         }
+        let stack = match state.mode {
+            NavigationMode::Disabled => return,
+            NavigationMode::Normal | NavigationMode::ReopeningClosedItem => {
+                state.forward_stack.clear();
+                &mut state.backward_stack
+            }
+            NavigationMode::GoingBack => &mut state.forward_stack,
+            NavigationMode::GoingForward => &mut state.backward_stack,
+            NavigationMode::ClosingItem => &mut state.closed_stack,
+        };
+        if let NavigationTarget::Item(entry) = &mut target {
+            entry.timestamp = state.next_timestamp.fetch_add(1, Ordering::SeqCst);
+        }
+        if !closing {
+            stack.retain(|previous| match (previous, &target) {
+                (NavigationTarget::Item(previous), NavigationTarget::Item(next)) => {
+                    previous.item.id() != next.item.id() || previous.row != next.row
+                }
+                (NavigationTarget::Alternate(previous), NavigationTarget::Alternate(next)) => {
+                    previous.id != next.id
+                }
+                _ => true,
+            });
+        }
+        if stack.len() >= MAX_NAVIGATION_HISTORY_LEN {
+            stack.pop_front();
+        }
+        stack.push_back(target);
         state.did_update(cx);
     }
 
@@ -5042,9 +5206,11 @@ impl NavHistoryState {
     }
 
     fn retain_entries(&mut self, retain: impl Fn(EntityId) -> bool) {
-        self.backward_stack.retain(|entry| retain(entry.item.id()));
-        self.forward_stack.retain(|entry| retain(entry.item.id()));
-        self.closed_stack.retain(|entry| retain(entry.item.id()));
+        let keep =
+            |target: &NavigationTarget| target.item().is_none_or(|entry| retain(entry.item.id()));
+        self.backward_stack.retain(keep);
+        self.forward_stack.retain(keep);
+        self.closed_stack.retain(keep);
         let old_position = self.tag_stack_pos;
         let mut index = 0;
         self.tag_stack.retain(|entry| {
@@ -5274,6 +5440,149 @@ mod tests {
         }
     }
 
+    fn alternate_location(id: &'static str, view: &Entity<TestItem>) -> AlternateLocation {
+        let view = view.downgrade();
+        AlternateLocation {
+            id: id.into(),
+            restore: Arc::new(move |_, _, _, cx| {
+                let view = view.upgrade()?;
+                let focus = view.focus_handle(cx);
+                Some((view.into(), focus))
+            }),
+        }
+    }
+
+    #[gpui::test]
+    async fn test_alternate_navigation_and_close_history(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let session = cx.new(TestItem::new);
+        let first = cx.new(TestItem::new);
+        let second = cx.new(TestItem::new);
+        pane.update_in(cx, |pane, window, cx| {
+            assert!(pane.restore_alternate(
+                alternate_location("session", &session),
+                NavigationMode::Normal,
+                window,
+                cx
+            ));
+            pane.add_item(Box::new(first.clone()), true, true, None, window, cx);
+        });
+        pane.update_in(cx, |pane, window, cx| {
+            pane.add_item(Box::new(second.clone()), true, true, None, window, cx);
+        });
+        cx.run_until_parked();
+        let navigate = |direction, cx: &mut VisualTestContext| {
+            let button = MouseButton::Navigate(direction);
+            let position = gpui::point(px(120.), px(140.));
+            cx.simulate_mouse_down(position, button, Modifiers::default());
+            cx.simulate_mouse_up(position, button, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let focused = |item: &Entity<TestItem>, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| item.focus_handle(cx).is_focused(window))
+        };
+        navigate(NavigationDirection::Back, cx);
+        assert!(focused(&first, cx));
+        navigate(NavigationDirection::Back, cx);
+        assert!(focused(&session, cx));
+        navigate(NavigationDirection::Forward, cx);
+        assert!(focused(&first, cx));
+        navigate(NavigationDirection::Forward, cx);
+        assert!(focused(&second, cx));
+        pane.update_in(cx, |pane, window, cx| {
+            pane.remove_item(second.entity_id(), false, true, window, cx);
+        });
+        assert!(focused(&first, cx));
+        pane.update_in(cx, |pane, window, cx| {
+            pane.remove_item(first.entity_id(), false, true, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(focused(&session, cx));
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 0);
+        pane.update_in(cx, |pane, window, cx| {
+            pane.nav_history_mut().clear(cx);
+            pane.add_item(Box::new(first.clone()), true, true, None, window, cx);
+            assert!(pane.can_navigate_backward());
+            pane.remove_item(first.entity_id(), false, true, window, cx);
+            assert!(!pane.can_navigate_backward());
+        });
+        assert!(focused(&session, cx));
+    }
+
+    #[gpui::test]
+    async fn test_alternate_history_skips_expired_sessions_and_background_closes(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let session = cx.new(TestItem::new);
+        let expired = cx.new(TestItem::new);
+        let first = cx.new(TestItem::new);
+        let second = cx.new(TestItem::new);
+        pane.update_in(cx, |pane, window, cx| {
+            pane.add_item(Box::new(first.clone()), true, true, None, window, cx);
+        });
+        pane.update_in(cx, |pane, window, cx| {
+            assert!(pane.restore_alternate(
+                alternate_location("one", &session),
+                NavigationMode::Normal,
+                window,
+                cx
+            ));
+            assert!(pane.restore_alternate(
+                alternate_location("two", &expired),
+                NavigationMode::Normal,
+                window,
+                cx
+            ));
+            pane.add_item(Box::new(second.clone()), true, true, None, window, cx);
+        });
+        cx.run_until_parked();
+        drop(expired);
+        cx.run_until_parked();
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.go_back(pane.downgrade(), window, cx)
+            })
+            .await
+            .expect("back");
+        cx.run_until_parked();
+        pane.update_in(cx, |pane, window, cx| {
+            assert!(session.focus_handle(cx).is_focused(window));
+            pane.remove_item(second.entity_id(), false, true, window, cx);
+            assert!(session.focus_handle(cx).is_focused(window));
+            pane.activate_item(0, true, true, window, cx);
+            pane.add_item(Box::new(second.clone()), true, true, None, window, cx);
+        });
+        pane.update_in(cx, |pane, window, cx| {
+            pane.remove_item(first.entity_id(), false, true, window, cx);
+            assert!(second.focus_handle(cx).is_focused(window));
+        });
+        pane.update_in(cx, |pane, window, cx| {
+            assert!(pane.restore_alternate(
+                alternate_location("one", &session),
+                NavigationMode::Normal,
+                window,
+                cx
+            ));
+            pane.add_item(Box::new(first.clone()), true, true, None, window, cx);
+        });
+        drop(session);
+        cx.run_until_parked();
+        pane.update_in(cx, |pane, window, cx| {
+            pane.remove_item(first.entity_id(), false, true, window, cx);
+            assert!(pane.alternate_content().is_none());
+            assert!(second.focus_handle(cx).is_focused(window));
+        });
+    }
+
     #[gpui::test]
     async fn test_remove_navigation_history_paths(cx: &mut TestAppContext) {
         init_test(cx);
@@ -5305,7 +5614,7 @@ mod tests {
             {
                 let mut state = pane.nav_history.0.lock();
                 let items = [&live, &first_removed, &second_removed, &retained];
-                state.backward_stack = items.map(entry).into();
+                state.backward_stack = items.map(|item| NavigationTarget::Item(entry(item))).into();
                 state.forward_stack = state.backward_stack.clone();
                 state.closed_stack = state.backward_stack.clone();
                 for item in items {
@@ -5336,6 +5645,7 @@ mod tests {
                     assert_eq!(
                         stack
                             .iter()
+                            .filter_map(NavigationTarget::item)
                             .map(|entry| entry.item.id())
                             .collect::<Vec<_>>(),
                         vec![live.entity_id(), retained.entity_id()]

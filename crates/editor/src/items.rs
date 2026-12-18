@@ -2172,9 +2172,14 @@ pub async fn open_resolved_target(
     cx: &mut AsyncWindowContext,
 ) -> Result<bool> {
     let path_to_open = open_target.path();
-    let mut opened_items = workspace
+    let (from_alternate, open_items) = workspace
         .update_in(cx, |workspace, window, cx| {
-            workspace.open_paths(
+            let from_alternate = workspace
+                .active_pane()
+                .read(cx)
+                .alternate_content()
+                .is_some();
+            let open_items = workspace.open_paths(
                 vec![path_to_open.path.clone()],
                 workspace::OpenOptions {
                     visible: Some(workspace::OpenVisible::OnlyDirectories),
@@ -2183,10 +2188,11 @@ pub async fn open_resolved_target(
                 None,
                 window,
                 cx,
-            )
+            );
+            (from_alternate, open_items)
         })
-        .context("workspace update")?
-        .await;
+        .context("workspace update")?;
+    let mut opened_items = open_items.await;
     if opened_items.len() != 1 {
         debug_panic!(
             "Received {} items for one path {path_to_open:?}",
@@ -2215,7 +2221,12 @@ pub async fn open_resolved_target(
                             row.saturating_sub(1),
                             column.saturating_sub(1),
                         );
-                        editor.go_to_singleton_buffer_point(point, window, cx);
+                        if from_alternate {
+                            // Opening the file already recorded the link's origin, not the file's old cursor.
+                            editor.go_to_singleton_buffer_point_silently(point, window, cx);
+                        } else {
+                            editor.go_to_singleton_buffer_point(point, window, cx);
+                        }
                     }
                 })
                 .log_err();

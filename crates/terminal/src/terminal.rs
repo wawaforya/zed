@@ -1414,6 +1414,25 @@ impl TerminalBuilder {
         cx.background_spawn(fut)
     }
 
+    pub fn with_external_transport(
+        mut self,
+        directory: PathBuf,
+        remote: bool,
+        regexes: Vec<String>,
+        timeout: Duration,
+        send: impl Fn(ExternalEvent<'_>) + Send + Sync + 'static,
+    ) -> Self {
+        self.terminal.terminal_type = TerminalType::External {
+            directory,
+            send: Box::new(send),
+        };
+        self.terminal.is_remote_terminal = remote;
+        self.terminal.hyperlink_regex_searches = RegexSearches::new(&regexes, timeout);
+        self.terminal.template.path_hyperlink_regexes = regexes;
+        self.terminal.template.path_hyperlink_timeout = timeout;
+        self
+    }
+
     pub fn subscribe(mut self, cx: &Context<Terminal>) -> Terminal {
         //Event loop
         self.terminal.event_loop_task = cx.spawn(async move |terminal, cx| {
@@ -1508,7 +1527,18 @@ enum PtyResources {
     Released,
 }
 
+pub enum ExternalEvent<'a> {
+    Input(&'a [u8]),
+    Reply(&'a [u8]),
+    Resize(TerminalBounds),
+    Focus(bool),
+}
+
 enum TerminalType {
+    External {
+        directory: PathBuf,
+        send: Box<dyn Fn(ExternalEvent<'_>) + Send + Sync>,
+    },
     Pty {
         resources: PtyResources,
         info: Arc<PtyProcessInfo>,
@@ -1671,7 +1701,7 @@ impl Terminal {
                 cx.write_to_clipboard(ClipboardItem::new_string(data))
             }
             TerminalBackendEvent::ClipboardLoad(format) => {
-                self.write_to_pty(
+                self.write_reply(
                     match &cx.read_from_clipboard().and_then(|item| item.text()) {
                         // The terminal only supports pasting strings, not images.
                         Some(text) => format(text),
@@ -1680,9 +1710,9 @@ impl Terminal {
                     .into_bytes(),
                 )
             }
-            TerminalBackendEvent::PtyWrite(out) => self.write_to_pty(out.into_bytes()),
+            TerminalBackendEvent::PtyWrite(out) => self.write_reply(out.into_bytes()),
             TerminalBackendEvent::TextAreaSizeRequest(format) => {
-                self.write_to_pty(format(self.last_content.terminal_bounds).into_bytes())
+                self.write_reply(format(self.last_content.terminal_bounds).into_bytes())
             }
             TerminalBackendEvent::CursorBlinkingChange => {
                 let blinking = cursor_blinking(&self.term.lock());
@@ -1715,7 +1745,7 @@ impl Terminal {
 
                 let color = palette_color(&self.term.lock(), index)
                     .unwrap_or_else(|| to_vte_rgb(get_color_at_index(index, cx.theme().as_ref())));
-                self.write_to_pty(format(color).into_bytes());
+                self.write_reply(format(color).into_bytes());
             }
             TerminalBackendEvent::ChildExit(exit_status) => {
                 self.register_task_finished(Some(exit_status), cx);
@@ -1750,6 +1780,8 @@ impl Terminal {
                 } = &self.terminal_type
                 {
                     pty_tx.resize(new_bounds);
+                } else if let TerminalType::External { send, .. } = &self.terminal_type {
+                    send(ExternalEvent::Resize(new_bounds));
                 }
 
                 resize(term, new_bounds);
@@ -1998,10 +2030,16 @@ impl Terminal {
     pub fn write_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let mut previous_byte_was_cr = false;
         let converted = convert_lf_to_crlf(bytes, &mut previous_byte_was_cr);
+        self.write_raw_output(&converted, cx);
+    }
+
+    /// A remote PTY already applied its own line discipline. In particular, a bare LF
+    /// in a full-screen application must not move the cursor to column zero.
+    pub fn write_raw_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let mut term = self.term.lock();
         self.output_processor
             .get_or_insert_with(OutputParser::new)
-            .advance(&mut term, &converted);
+            .advance(&mut term, bytes);
         drop(term);
         self.detect_init_command_startup_marker();
         cx.emit(Event::Wakeup);
@@ -2194,6 +2232,14 @@ impl Terminal {
         }
     }
 
+    fn write_reply(&self, bytes: Vec<u8>) {
+        if let TerminalType::External { send, .. } = &self.terminal_type {
+            send(ExternalEvent::Reply(&bytes));
+        } else {
+            self.write_to_pty(bytes);
+        }
+    }
+
     /// Write the Input payload to the PTY, if applicable.
     /// (This is a no-op for display-only terminals.)
     fn write_to_pty(&self, input: impl Into<Cow<'static, [u8]>>) {
@@ -2213,6 +2259,8 @@ impl Terminal {
                 }
             }
             pty_tx.notify(input);
+        } else if let TerminalType::External { send, .. } = &self.terminal_type {
+            send(ExternalEvent::Input(&input));
         }
     }
 
@@ -2530,13 +2578,17 @@ impl Terminal {
     }
 
     pub fn focus_in(&self) {
-        if self.last_content.mode.contains(Modes::FOCUS_IN_OUT) {
+        if let TerminalType::External { send, .. } = &self.terminal_type {
+            send(ExternalEvent::Focus(true));
+        } else if self.last_content.mode.contains(Modes::FOCUS_IN_OUT) {
             self.write_to_pty("\x1b[I".as_bytes());
         }
     }
 
     pub fn focus_out(&mut self) {
-        if self.last_content.mode.contains(Modes::FOCUS_IN_OUT) {
+        if let TerminalType::External { send, .. } = &self.terminal_type {
+            send(ExternalEvent::Focus(false));
+        } else if self.last_content.mode.contains(Modes::FOCUS_IN_OUT) {
             self.write_to_pty("\x1b[O".as_bytes());
         }
     }
@@ -2985,7 +3037,19 @@ impl Terminal {
         })
     }
 
+    pub fn set_external_directory(&mut self, path: &Path) {
+        if let TerminalType::External { directory, .. } = &mut self.terminal_type
+            && directory.as_path() != path
+        {
+            *directory = path.to_owned();
+            self.record_cwd_change(path.to_owned());
+        }
+    }
+
     pub fn working_directory(&self) -> Option<PathBuf> {
+        if let TerminalType::External { directory, .. } = &self.terminal_type {
+            return Some(directory.clone());
+        }
         if self.is_remote_terminal {
             // We can't yet reliably detect the working directory of a shell on the
             // SSH host. Until we can do that, it doesn't make sense to display
@@ -3004,7 +3068,7 @@ impl Terminal {
                 .read()
                 .as_ref()
                 .and_then(|process| foreground_process_command_from_argv(&process.argv)),
-            TerminalType::DisplayOnly => None,
+            TerminalType::DisplayOnly | TerminalType::External { .. } => None,
         }
     }
 
@@ -3021,7 +3085,7 @@ impl Terminal {
                 .read()
                 .as_ref()
                 .map(|process| process.cwd.clone()),
-            TerminalType::DisplayOnly => None,
+            TerminalType::DisplayOnly | TerminalType::External { .. } => None,
         }
     }
 
@@ -3123,7 +3187,9 @@ impl Terminal {
                             format!("{process_file} — {process_name}")
                         })
                         .unwrap_or_else(|| "Terminal".to_string()),
-                    TerminalType::DisplayOnly => "Terminal".to_string(),
+                    TerminalType::DisplayOnly | TerminalType::External { .. } => {
+                        "Terminal".to_string()
+                    }
                 }),
         }
     }
@@ -3140,7 +3206,7 @@ impl Terminal {
                     // and wait_for_completed_task can complete
                     info.kill_child_process();
                 }
-                TerminalType::DisplayOnly => {
+                TerminalType::DisplayOnly | TerminalType::External { .. } => {
                     // Non-PTY task terminals own their subprocess directly.
                     if let Some(subprocess) = &self.subprocess {
                         subprocess.kill();
@@ -3195,14 +3261,14 @@ impl Terminal {
     pub fn pid(&self) -> Option<sysinfo::Pid> {
         match &self.terminal_type {
             TerminalType::Pty { info, .. } => info.pid(),
-            TerminalType::DisplayOnly => None,
+            TerminalType::DisplayOnly | TerminalType::External { .. } => None,
         }
     }
 
     pub fn pid_getter(&self) -> Option<&ProcessIdGetter> {
         match &self.terminal_type {
             TerminalType::Pty { info, .. } => Some(info.pid_getter()),
-            TerminalType::DisplayOnly => None,
+            TerminalType::DisplayOnly | TerminalType::External { .. } => None,
         }
     }
 
@@ -6236,6 +6302,7 @@ mod tests {
                 info.current.read().is_some()
             ),
             TerminalType::DisplayOnly => "display-only".to_string(),
+            TerminalType::External { .. } => "external".to_string(),
         });
         panic!(
             "Expected foreground process command name to be {expected:?}, got {command_name:?}; process info: {process_info:?}"
