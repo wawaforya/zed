@@ -21,17 +21,31 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use ui::{Color, Icon, IconName, SharedString, prelude::*};
+use ui::{Color, ContextMenuEntry, Icon, IconName, SharedString, prelude::*};
 use util::paths::PathExt as _;
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
     item::{ItemEvent, SaveOptions},
+    notifications::NotifyTaskExt as _,
     searchable::SearchableItemHandle,
 };
 
+#[derive(Clone)]
+pub enum ClipboardDiffTarget {
+    File(ProjectPath),
+    Buffer(Entity<Buffer>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ClipboardDirection {
+    ClipboardToFile,
+    FileToClipboard,
+}
+
 pub struct FileDiffView {
     editor: Entity<SplittableEditor>,
+    clipboard_direction: Option<ClipboardDirection>,
     old_buffer: Entity<Buffer>,
     new_buffer: Entity<Buffer>,
     buffer_changes_tx: watch::Sender<()>,
@@ -41,6 +55,130 @@ pub struct FileDiffView {
 const RECALCULATE_DIFF_DEBOUNCE: Duration = Duration::from_millis(250);
 
 impl FileDiffView {
+    pub fn clipboard_diff_entries(
+        target: ClipboardDiffTarget,
+        workspace: WeakEntity<Workspace>,
+        cx: &App,
+    ) -> [ContextMenuEntry; 2] {
+        fn clipboard_text(item: &gpui::ClipboardItem) -> Option<&str> {
+            item.entries().iter().find_map(|entry| match entry {
+                gpui::ClipboardEntry::String(text) => Some(text.text().as_str()),
+                _ => None,
+            })
+        }
+        let has_text = cx
+            .read_from_clipboard()
+            .as_ref()
+            .and_then(clipboard_text)
+            .is_some();
+        [
+            ("Diff Clipboard → File", ClipboardDirection::ClipboardToFile),
+            ("Diff File → Clipboard", ClipboardDirection::FileToClipboard),
+        ]
+        .map(|(label, direction)| {
+            let workspace = workspace.clone();
+            let target = target.clone();
+            ContextMenuEntry::new(label)
+                .disabled(!has_text)
+                .handler(move |window, cx| {
+                    let item = cx.read_from_clipboard();
+                    let Some(text) = item.as_ref().and_then(clipboard_text) else {
+                        return;
+                    };
+                    Self::open_clipboard(
+                        target.clone(),
+                        text.to_owned(),
+                        direction,
+                        workspace.clone(),
+                        window,
+                        cx,
+                    )
+                    .detach_and_notify_err(workspace.clone(), window, cx);
+                })
+        })
+    }
+
+    fn open_clipboard(
+        target: ClipboardDiffTarget,
+        text: String,
+        direction: ClipboardDirection,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        window.spawn(cx, async move |cx| {
+            let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
+            let file = match target {
+                ClipboardDiffTarget::Buffer(buffer) => buffer,
+                ClipboardDiffTarget::File(path) => {
+                    project
+                        .update(cx, |project, cx| project.open_buffer(path, cx))
+                        .await?
+                }
+            };
+            let clipboard = cx.new(|cx| {
+                let mut buffer = Buffer::local(text, cx);
+                if let Some(registry) = file.read(cx).language_registry() {
+                    buffer.set_language_registry(registry);
+                }
+                buffer.set_language(file.read(cx).language().cloned(), cx);
+                buffer.set_capability(language::Capability::ReadOnly, cx);
+                buffer
+            });
+            let version = file.read_with(cx, |buffer, _| buffer.version());
+            let (base, target) = match direction {
+                ClipboardDirection::ClipboardToFile => (clipboard, file.clone()),
+                ClipboardDirection::FileToClipboard => (file.clone(), clipboard),
+            };
+            let diff = build_buffer_diff(&base, &target, cx).await?;
+            workspace.update_in(cx, |workspace, window, cx| {
+                let handle = cx.entity();
+                let view = cx.new(|cx| {
+                    let mut view = Self::new(base, target, diff, project, handle, window, cx);
+                    view.clipboard_direction = Some(direction);
+                    let path = view.tab_tooltip_text(cx).unwrap_or_default();
+                    view.editor
+                        .read(cx)
+                        .rhs_editor()
+                        .clone()
+                        .update(cx, |editor, _| {
+                            editor.set_breadcrumb_header(path.to_string());
+                            if direction == ClipboardDirection::FileToClipboard {
+                                editor.set_read_only(true);
+                            }
+                        });
+                    if direction == ClipboardDirection::ClipboardToFile {
+                        cx.subscribe(&view.editor, |_, _, event: &EditorEvent, cx| {
+                            cx.emit(event.clone());
+                        })
+                        .detach();
+                    }
+                    if file.read(cx).version() != version {
+                        view.buffer_changes_tx.send(()).ok();
+                    }
+                    view
+                });
+                workspace.active_pane().update(cx, |pane, cx| {
+                    pane.add_item(Box::new(view.clone()), true, true, None, window, cx);
+                });
+                view
+            })
+        })
+    }
+
+    fn comparison_title(&self, label: impl Fn(&Entity<Buffer>) -> String) -> SharedString {
+        match self.clipboard_direction {
+            Some(ClipboardDirection::ClipboardToFile) => {
+                format!("Clipboard → {}", label(&self.new_buffer))
+            }
+            Some(ClipboardDirection::FileToClipboard) => {
+                format!("{} → Clipboard", label(&self.old_buffer))
+            }
+            None => format!("{} ↔ {}", label(&self.old_buffer), label(&self.new_buffer)),
+        }
+        .into()
+    }
+
     #[ztracing::instrument(skip_all)]
     pub fn open(
         old_path: PathBuf,
@@ -179,6 +317,7 @@ impl FileDiffView {
 
         Self {
             editor,
+            clipboard_direction: None,
             buffer_changes_tx,
             old_buffer,
             new_buffer,
@@ -282,10 +421,7 @@ impl Item for FileDiffView {
                 })
                 .unwrap_or_else(|| MultiBuffer::DEFAULT_TITLE.into())
         };
-        let old_filename = title_text(&self.old_buffer);
-        let new_filename = title_text(&self.new_buffer);
-
-        format!("{old_filename} ↔ {new_filename}").into()
+        self.comparison_title(title_text)
     }
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<ui::SharedString> {
@@ -296,10 +432,7 @@ impl Item for FileDiffView {
                 .map(|file| file.full_path(cx).compact().to_string_lossy().into_owned())
                 .unwrap_or_else(|| MultiBuffer::DEFAULT_TITLE.into())
         };
-        let old_path = path(&self.old_buffer);
-        let new_path = path(&self.new_buffer);
-
-        Some(format!("{old_path} ↔ {new_path}").into())
+        Some(self.comparison_title(path))
     }
 
     fn to_item_events(event: &EditorEvent, f: &mut dyn FnMut(ItemEvent)) {
@@ -390,8 +523,39 @@ impl Item for FileDiffView {
         });
     }
 
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.clipboard_direction == Some(ClipboardDirection::ClipboardToFile)
+            && self.editor.read(cx).is_dirty(cx)
+    }
+
+    fn has_conflict(&self, cx: &App) -> bool {
+        self.clipboard_direction == Some(ClipboardDirection::ClipboardToFile)
+            && self.editor.read(cx).has_conflict(cx)
+    }
+
+    fn has_deleted_file(&self, cx: &App) -> bool {
+        self.clipboard_direction == Some(ClipboardDirection::ClipboardToFile)
+            && self.editor.read(cx).has_deleted_file(cx)
+    }
+
     fn can_save(&self, cx: &App) -> bool {
         self.editor.read(cx).rhs_editor().read(cx).can_save(cx)
+    }
+
+    fn can_save_as(&self, cx: &App) -> bool {
+        self.clipboard_direction == Some(ClipboardDirection::ClipboardToFile)
+            && self.new_buffer.read(cx).capability().editable()
+    }
+
+    fn save_as(
+        &mut self,
+        project: Entity<Project>,
+        path: ProjectPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.editor
+            .update(cx, |editor, cx| editor.save_as(project, path, window, cx))
     }
 
     fn save(
@@ -735,6 +899,137 @@ mod tests {
             buffer.read(cx).language().map(|language| language.name())
         });
         assert_eq!(lhs_language, Some("Rust".into()));
+    }
+
+    #[gpui::test]
+    async fn test_clipboard_file_diff_directions_and_save(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), serde_json::json!({"file.txt": "on disk"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+        let (root, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.run_until_parked();
+        let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+        let path = project.read_with(cx, |project, cx| {
+            project
+                .find_project_path(path!("/test/file.txt"), cx)
+                .expect("file")
+        });
+        let open = |target, direction, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                FileDiffView::open_clipboard(
+                    target,
+                    "pasted".into(),
+                    direction,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+        };
+        let forward = open(
+            ClipboardDiffTarget::File(path),
+            ClipboardDirection::ClipboardToFile,
+            cx,
+        )
+        .await
+        .expect("clipboard to file");
+        cx.run_until_parked();
+        let file = forward.update_in(cx, |view, window, cx| {
+            assert_eq!(view.tab_content_text(0, cx), "Clipboard → file.txt");
+            assert_eq!(view.old_buffer.read(cx).text(), "pasted");
+            assert_eq!(view.new_buffer.read(cx).text(), "on disk");
+            assert!(view.can_save(cx));
+            view.editor.update(cx, |editor, cx| {
+                assert!(!editor.rhs_editor().read(cx).read_only(cx));
+                editor.toggle_split(&editor::ToggleSplitDiff, window, cx);
+                assert!(editor.lhs_editor().expect("left").read(cx).read_only(cx));
+                editor.rhs_editor().update(cx, |editor, cx| {
+                    assert!(!editor.read_only(cx));
+                    editor.insert("edited ", window, cx);
+                });
+            });
+            assert!(view.is_dirty(cx));
+            view.new_buffer.clone()
+        });
+        assert_eq!(
+            file.read_with(cx, |buffer, _| buffer.text()),
+            "edited on disk"
+        );
+        let reverse = open(
+            ClipboardDiffTarget::Buffer(file.clone()),
+            ClipboardDirection::FileToClipboard,
+            cx,
+        )
+        .await
+        .expect("file to clipboard");
+        cx.run_until_parked();
+        reverse.update_in(cx, |view, window, cx| {
+            assert_eq!(view.tab_content_text(0, cx), "file.txt → Clipboard");
+            assert_eq!(view.old_buffer, file);
+            assert_eq!(view.new_buffer.read(cx).text(), "pasted");
+            assert!(!view.can_save(cx));
+            assert!(!view.can_save_as(cx));
+            assert!(!view.is_dirty(cx));
+            view.editor.update(cx, |editor, cx| {
+                assert!(editor.rhs_editor().read(cx).read_only(cx));
+                if !editor.is_split() {
+                    editor.toggle_split(&editor::ToggleSplitDiff, window, cx);
+                }
+                assert!(editor.lhs_editor().expect("left").read(cx).read_only(cx));
+                assert!(editor.rhs_editor().read(cx).read_only(cx));
+            });
+        });
+        forward
+            .update_in(cx, |view, window, cx| {
+                view.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+            .await
+            .expect("save file");
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(path!("/test/file.txt").as_ref())
+                .await
+                .expect("saved file")
+                .replace("\r\n", "\n"),
+            "edited on disk\n"
+        );
+        assert!(!forward.read_with(cx, |view, cx| view.is_dirty(cx)));
+
+        let untitled = project
+            .update(cx, |project, cx| project.create_buffer(None, true, cx))
+            .await
+            .expect("untitled");
+        let empty = open(
+            ClipboardDiffTarget::Buffer(untitled.clone()),
+            ClipboardDirection::ClipboardToFile,
+            cx,
+        )
+        .await
+        .expect("empty target");
+        empty.read_with(cx, |view, cx| {
+            assert_eq!(view.new_buffer, untitled);
+            assert!(view.can_save_as(cx));
+            assert!(!view.can_save(cx));
+            assert!(!view.editor.read(cx).rhs_editor().read(cx).read_only(cx));
+        });
+        file.update(cx, |buffer, cx| {
+            buffer.set_capability(language::Capability::Read, cx)
+        });
+        let read_only = open(
+            ClipboardDiffTarget::Buffer(file),
+            ClipboardDirection::ClipboardToFile,
+            cx,
+        )
+        .await
+        .expect("read-only target");
+        read_only.read_with(cx, |view, cx| {
+            assert!(!view.can_save(cx));
+            assert!(!view.can_save_as(cx));
+            assert!(view.editor.read(cx).rhs_editor().read(cx).read_only(cx));
+        });
     }
 
     #[gpui::test]

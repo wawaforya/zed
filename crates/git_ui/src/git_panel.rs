@@ -9075,7 +9075,7 @@ impl GitPanel {
         let project = self.project.clone();
         let entry_id = file_id(project.read(cx), cx)?;
         Some(
-            ContextMenuEntry::new("Reveal In Project Panel")
+            ContextMenuEntry::new("Reveal in Project Panel")
                 .action(Box::new(workspace::RevealInProjectPanel::default()))
                 .handler(move |_, cx| {
                     project.update(cx, |project, cx| {
@@ -11431,7 +11431,7 @@ mod tests {
             cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
             draw_panel_frames(cx);
             let reveal = cx
-                .debug_bounds("MENU_ITEM-Reveal In Project Panel")
+                .debug_bounds("MENU_ITEM-Reveal in Project Panel")
                 .expect("reveal menu item");
             cx.simulate_click(reveal.center(), Modifiers::none());
             draw_panel_frames(cx);
@@ -11484,7 +11484,7 @@ mod tests {
             });
             draw_panel_frames(cx);
             assert!(
-                cx.debug_bounds("MENU_ITEM-Reveal In Project Panel")
+                cx.debug_bounds("MENU_ITEM-Reveal in Project Panel")
                     .is_none()
             );
         };
