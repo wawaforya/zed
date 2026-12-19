@@ -11127,6 +11127,145 @@ async fn test_compare_selected_files(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_file_context_menus_target_inactive_tab_and_project_file(cx: &mut TestAppContext) {
+    init_test_with_git_ui(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+            ".git": {}, "one.txt": "disk", "two.txt": "active", "three.txt": "unopened"
+        }),
+    )
+    .await;
+    fs.set_status_for_repo(path!("/project/.git").as_ref(), &[]);
+    fs.set_graph_commits(
+        Path::new(path!("/project/.git")),
+        vec![Arc::new(InitialGraphCommitData {
+            sha: Oid::from_bytes(&[1; 20]).expect("SHA"),
+            parents: smallvec![],
+            ref_names: vec!["HEAD".into()],
+        })],
+    );
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let (root, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    cx.simulate_resize(gpui::size(px(1600.), px(1100.)));
+    cx.run_until_parked();
+    let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.focus_panel::<ProjectPanel>(window, cx);
+        panel
+    });
+    for path in [path!("/project/one.txt"), path!("/project/two.txt")] {
+        let path = project.read_with(cx, |project, cx| {
+            project.find_project_path(path, cx).expect("file")
+        });
+        let item = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(path, None, true, window, cx)
+            })
+            .await
+            .expect("editor");
+        item.downcast::<Editor>()
+            .expect("editor")
+            .update_in(cx, |editor, window, cx| {
+                editor.insert("unsaved ", window, cx);
+            });
+    }
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("clipboard".into())));
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.refresh().expect("draw workspace");
+    };
+    let menu = |cx: &mut VisualTestContext| {
+        draw(cx);
+        let position = cx.debug_bounds("TAB-0").expect("first tab").center();
+        cx.simulate_mouse_down(position, MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(position, MouseButton::Right, gpui::Modifiers::none());
+        draw(cx);
+    };
+    let click = |label, cx: &mut VisualTestContext| {
+        let position = cx.debug_bounds(label).expect("menu entry").center();
+        cx.simulate_click(position, gpui::Modifiers::none());
+        draw(cx);
+    };
+    menu(cx);
+    for entry in [
+        "MENU_ITEM-Close Left",
+        "MENU_ITEM-Close Right",
+        "MENU_ITEM-Close Clean",
+        "MENU_ITEM-Open File Permalink",
+        "MENU_ITEM-Copy File Permalink",
+    ] {
+        assert!(cx.debug_bounds(entry).is_none(), "{entry}");
+    }
+    let positions = [
+        "MENU_ITEM-Close All",
+        "MENU_ITEM-Pin Tab",
+        "MENU_ITEM-Make Tab Read-Only",
+        "MENU_ITEM-Copy Path",
+        "MENU_ITEM-View History",
+        "MENU_ITEM-Diff Clipboard → File",
+        "MENU_ITEM-Diff File → Clipboard",
+        "MENU_ITEM-Reveal in Project Panel",
+        "MENU_ITEM-Open in Terminal",
+    ]
+    .map(|label| cx.debug_bounds(label).expect(label).center().y);
+    assert!(positions.is_sorted());
+    click("MENU_ITEM-Diff Clipboard → File", cx);
+    workspace.read_with(cx, |workspace, cx| {
+        let diff = workspace
+            .active_item_as::<FileDiffView>(cx)
+            .expect("file diff");
+        assert_eq!(diff.read(cx).tab_content_text(0, cx), "Clipboard → one.txt");
+        let editor = workspace.active_item_as::<Editor>(cx).expect("diff editor");
+        let file = editor
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("file");
+        assert_eq!(file.read(cx).text(), "unsaved disk");
+    });
+    menu(cx);
+    click("MENU_ITEM-View History", cx);
+    workspace.read_with(cx, |workspace, cx| {
+        let graph = workspace
+            .active_item_as::<git_ui::git_graph_next::GitGraphNext>(cx)
+            .expect("history");
+        assert_eq!(
+            graph.read(cx).log_source_for_test(),
+            &LogSource::Path(RepoPath::new("one.txt").expect("path"))
+        );
+    });
+    select_path(&panel, "project/three.txt", cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.deploy_context_menu(
+            ContextMenuPlacement::AtEntry,
+            panel.selection.expect("file").entry_id,
+            window,
+            cx,
+        );
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("MENU_ITEM-Open File Permalink").is_none());
+    assert!(cx.debug_bounds("MENU_ITEM-Copy File Permalink").is_none());
+    click("MENU_ITEM-Diff File → Clipboard", cx);
+    workspace.read_with(cx, |workspace, cx| {
+        let diff = workspace
+            .active_item_as::<FileDiffView>(cx)
+            .expect("file diff");
+        assert_eq!(
+            diff.read(cx).tab_content_text(0, cx),
+            "three.txt → Clipboard"
+        );
+        assert_eq!(workspace.items_of_type::<Editor>(cx).count(), 2);
+    });
+}
+
+#[gpui::test]
 async fn test_compare_files_context_menu(cx: &mut gpui::TestAppContext) {
     init_test_with_editor(cx);
 

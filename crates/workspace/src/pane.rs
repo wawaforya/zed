@@ -55,6 +55,12 @@ use util::{
     serde::default_true, truncate_and_remove_front,
 };
 
+pub struct EditorTabMenu(
+    pub fn(&dyn ItemHandle, WeakEntity<Workspace>, &mut App) -> Option<Vec<ContextMenuEntry>>,
+);
+
+impl gpui::Global for EditorTabMenu {}
+
 /// A selected entry in e.g. project panel.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SelectedEntry {
@@ -3288,6 +3294,14 @@ impl Pane {
                 let pane = pane.clone();
                 let menu_context = menu_context.clone();
                 let extra_actions = item_handle.tab_extra_context_menu_actions(window, cx);
+                let editor_entries = cx
+                    .try_global::<EditorTabMenu>()
+                    .map(|builder| builder.0)
+                    .and_then(|build| {
+                        let workspace = pane.upgrade()?.read(cx).workspace.clone();
+                        build(item_handle.as_ref(), workspace, cx)
+                    });
+                let is_editor = editor_entries.is_some();
                 ContextMenu::build(window, cx, move |mut menu, window, cx| {
                     let close_active_item_action = CloseActiveItem {
                         save_intent: None,
@@ -3361,49 +3375,64 @@ impl Pane {
                                         )),
                                 )
                             }))
-                            .separator()
-                            .item(ContextMenuItem::Entry(
-                                ContextMenuEntry::new("Close Left")
-                                    .action(Box::new(close_items_to_the_left_action.clone()))
-                                    .disabled(!has_items_to_left)
-                                    .handler(window.handler_for(&pane, move |pane, window, cx| {
-                                        pane.close_items_to_the_left_by_id(
-                                            Some(item_id),
-                                            &close_items_to_the_left_action,
-                                            window,
-                                            cx,
-                                        )
-                                        .detach_and_log_err(cx);
-                                    })),
-                            ))
-                            .item(ContextMenuItem::Entry(
-                                ContextMenuEntry::new("Close Right")
-                                    .action(Box::new(close_items_to_the_right_action.clone()))
-                                    .disabled(!has_items_to_right)
-                                    .handler(window.handler_for(&pane, move |pane, window, cx| {
-                                        pane.close_items_to_the_right_by_id(
-                                            Some(item_id),
-                                            &close_items_to_the_right_action,
-                                            window,
-                                            cx,
-                                        )
-                                        .detach_and_log_err(cx);
-                                    })),
-                            ))
-                            .separator()
-                            .item(ContextMenuItem::Entry(
-                                ContextMenuEntry::new("Close Clean")
-                                    .action(Box::new(close_clean_items_action.clone()))
-                                    .disabled(!has_clean_items)
-                                    .handler(window.handler_for(&pane, move |pane, window, cx| {
-                                        pane.close_clean_items(
-                                            &close_clean_items_action,
-                                            window,
-                                            cx,
-                                        )
-                                        .detach_and_log_err(cx)
-                                    })),
-                            ))
+                            .when(!is_editor, |menu| {
+                                menu.separator()
+                                    .item(ContextMenuItem::Entry(
+                                        ContextMenuEntry::new("Close Left")
+                                            .action(Box::new(
+                                                close_items_to_the_left_action.clone(),
+                                            ))
+                                            .disabled(!has_items_to_left)
+                                            .handler(window.handler_for(
+                                                &pane,
+                                                move |pane, window, cx| {
+                                                    pane.close_items_to_the_left_by_id(
+                                                        Some(item_id),
+                                                        &close_items_to_the_left_action,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                    .detach_and_log_err(cx);
+                                                },
+                                            )),
+                                    ))
+                                    .item(ContextMenuItem::Entry(
+                                        ContextMenuEntry::new("Close Right")
+                                            .action(Box::new(
+                                                close_items_to_the_right_action.clone(),
+                                            ))
+                                            .disabled(!has_items_to_right)
+                                            .handler(window.handler_for(
+                                                &pane,
+                                                move |pane, window, cx| {
+                                                    pane.close_items_to_the_right_by_id(
+                                                        Some(item_id),
+                                                        &close_items_to_the_right_action,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                    .detach_and_log_err(cx);
+                                                },
+                                            )),
+                                    ))
+                                    .separator()
+                                    .item(ContextMenuItem::Entry(
+                                        ContextMenuEntry::new("Close Clean")
+                                            .action(Box::new(close_clean_items_action.clone()))
+                                            .disabled(!has_clean_items)
+                                            .handler(window.handler_for(
+                                                &pane,
+                                                move |pane, window, cx| {
+                                                    pane.close_clean_items(
+                                                        &close_clean_items_action,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                    .detach_and_log_err(cx)
+                                                },
+                                            )),
+                                    ))
+                            })
                             .entry(
                                 "Close All",
                                 Some(Box::new(close_all_items_action.clone())),
@@ -3435,13 +3464,16 @@ impl Pane {
                             })
                         };
 
+                        if is_editor {
+                            menu = pin_tab_entries(menu);
+                        }
                         if can_toggle_read_only && capability != Capability::ReadOnly {
                             let read_only_label = if capability.editable() {
                                 "Make Tab Read-Only"
                             } else {
                                 "Make Tab Editable"
                             };
-                            menu = menu.separator().entry(
+                            menu = menu.when(!is_editor, |menu| menu.separator()).entry(
                                 read_only_label,
                                 None,
                                 window.handler_for(&pane, move |pane, window, cx| {
@@ -3534,7 +3566,7 @@ impl Pane {
                                         }),
                                     )
                                 })
-                                .when(has_git_repo, |menu| {
+                                .when(has_git_repo && !is_editor, |menu| {
                                     menu.separator().when_some(
                                         project_path.clone(),
                                         |menu, project_path| {
@@ -3581,9 +3613,45 @@ impl Pane {
                                         },
                                     )
                                 })
+                                .when_some(editor_entries, |menu, entries| {
+                                    menu.when(!entries.is_empty(), |menu| {
+                                        menu.separator().extend(entries)
+                                    })
+                                });
+                            let reveal_in_project_panel = |menu: ContextMenu| {
+                                menu.entry(
+                                    if is_editor {
+                                        "Reveal in Project Panel"
+                                    } else {
+                                        "Reveal In Project Panel"
+                                    },
+                                    Some(Box::new(RevealInProjectPanel::default())),
+                                    window.handler_for(&pane, move |pane, _, cx| {
+                                        pane.project
+                                            .update(cx, |_, cx| {
+                                                cx.emit(project::Event::RevealInProjectPanel(
+                                                    ProjectEntryId::from_proto(entry_id),
+                                                ))
+                                            })
+                                            .log_err();
+                                    }),
+                                )
+                            };
+                            menu = menu
+                                .when(
+                                    is_editor
+                                        && (visible_in_project_panel
+                                            || (is_local && reveal_path.is_some())
+                                            || parent_abs_path.is_some()),
+                                    |menu| menu.separator(),
+                                )
+                                .when(
+                                    is_editor && visible_in_project_panel,
+                                    reveal_in_project_panel,
+                                )
                                 .when(is_local, |menu| {
                                     menu.when_some(reveal_path, |menu, reveal_path| {
-                                        menu.separator().entry(
+                                        menu.when(!is_editor, |menu| menu.separator()).entry(
                                             ui::utils::reveal_in_file_manager_label(is_remote),
                                             Some(Box::new(
                                                 zed_actions::editor::RevealInFileManager,
@@ -3600,22 +3668,11 @@ impl Pane {
                                         )
                                     })
                                 })
-                                .map(pin_tab_entries)
-                                .when(visible_in_project_panel, |menu| {
-                                    menu.entry(
-                                        "Reveal In Project Panel",
-                                        Some(Box::new(RevealInProjectPanel::default())),
-                                        window.handler_for(&pane, move |pane, _, cx| {
-                                            pane.project
-                                                .update(cx, |_, cx| {
-                                                    cx.emit(project::Event::RevealInProjectPanel(
-                                                        ProjectEntryId::from_proto(entry_id),
-                                                    ))
-                                                })
-                                                .ok();
-                                        }),
-                                    )
-                                })
+                                .when(!is_editor, pin_tab_entries)
+                                .when(
+                                    !is_editor && visible_in_project_panel,
+                                    reveal_in_project_panel,
+                                )
                                 .when_some(parent_abs_path, |menu, parent_abs_path| {
                                     menu.entry(
                                         "Open in Terminal",
@@ -3632,8 +3689,12 @@ impl Pane {
                                         }),
                                     )
                                 });
+                        } else if let Some(entries) = editor_entries {
+                            if !entries.is_empty() {
+                                menu = menu.separator().extend(entries);
+                            }
                         } else {
-                            menu = menu.map(pin_tab_entries);
+                            menu = pin_tab_entries(menu);
                         }
                     };
 

@@ -69,7 +69,47 @@ pub mod unstaged_diff;
 pub use blame_ui::GitBlameStatus;
 pub use conflict_view::MergeConflictIndicator;
 
+fn editor_tab_menu(
+    item: &dyn workspace::ItemHandle,
+    workspace: WeakEntity<Workspace>,
+    cx: &mut App,
+) -> Option<Vec<ui::ContextMenuEntry>> {
+    use git_ui_core::file_diff_view::{ClipboardDiffTarget, FileDiffView};
+
+    // Diff views can act as editors too, but must keep their own tab menus.
+    let editor = item.downcast::<Editor>()?;
+    let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+    let mut entries = Vec::new();
+    if let Some(path) = item.project_path(cx)
+        && let Some(handle) = workspace.upgrade()
+    {
+        let store = handle.read(cx).project().read(cx).git_store().read(cx);
+        if store
+            .repository_and_path_for_project_path(&path, cx)
+            .is_some()
+            && !store
+                .project_path_git_status(&path, cx)
+                .is_some_and(|status| status.is_created())
+        {
+            entries.push(
+                ui::ContextMenuEntry::new("View History").handler(move |window, cx| {
+                    handle.update(cx, |workspace, cx| {
+                        git_ui_core::open_file_history(workspace, &path, window, cx);
+                    });
+                }),
+            );
+        }
+    }
+    entries.extend(FileDiffView::clipboard_diff_entries(
+        ClipboardDiffTarget::Buffer(buffer),
+        workspace,
+        cx,
+    ));
+    Some(entries)
+}
+
 pub fn init(cx: &mut App) {
+    cx.set_global(workspace::EditorTabMenu(editor_tab_menu));
     editor::set_blame_renderer(blame_ui::GitBlameRenderer, cx);
     commit_view::init(cx);
     git_graph::init(cx);

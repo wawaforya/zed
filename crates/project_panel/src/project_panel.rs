@@ -17,7 +17,7 @@ use editor::{
 use file_icons::FileIcons;
 use fs::TrashId;
 use git::status::GitSummary;
-use git_ui_core::file_diff_view::FileDiffView;
+use git_ui_core::file_diff_view::{ClipboardDiffTarget, FileDiffView};
 use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, Bounds,
     ClipboardEntry as GpuiClipboardEntry, ClipboardItem, Context, CursorStyle, DismissEvent, Div,
@@ -1234,12 +1234,20 @@ impl ProjectPanel {
                 && (cfg!(target_os = "windows")
                     || (settings.hide_root && visible_worktrees_count == 1));
             let should_show_compare = !is_dir && self.file_abs_paths_to_diff(cx).is_some();
+            let project_path = project::ProjectPath {
+                worktree_id,
+                path: entry.path.clone(),
+            };
+            let clipboard_entries =
+                (entry.is_file() && !entry.is_fifo && self.marked_entries.len() <= 1).then(|| {
+                    FileDiffView::clipboard_diff_entries(
+                        ClipboardDiffTarget::File(project_path.clone()),
+                        self.workspace.clone(),
+                        cx,
+                    )
+                });
 
             let (has_git_repo, has_history) = {
-                let project_path = project::ProjectPath {
-                    worktree_id,
-                    path: entry.path.clone(),
-                };
                 let git_store = project.git_store().read(cx);
                 let has_git_repo = git_store
                     .repository_and_path_for_project_path(&project_path, cx)
@@ -1264,6 +1272,7 @@ impl ProjectPanel {
                         .when(is_dir, |menu| {
                             menu.action("Search Inside", Box::new(NewSearchInDirectory))
                         })
+                        .when_some(clipboard_entries, |menu, entries| menu.extend(entries))
                     } else {
                         menu.action("New File", Box::new(NewFile))
                             .action("New Folder", Box::new(NewDirectory))
@@ -1297,10 +1306,6 @@ impl ProjectPanel {
                             .when(is_foldable, |menu| {
                                 menu.action("Fold Directory", Box::new(FoldDirectory))
                             })
-                            .when(should_show_compare, |menu| {
-                                menu.separator()
-                                    .action("Compare Marked Files", Box::new(CompareMarkedFiles))
-                            })
                             .separator()
                             .action("Cut", Box::new(Cut))
                             .action("Copy", Box::new(Copy))
@@ -1323,6 +1328,24 @@ impl ProjectPanel {
                                 "Copy Relative Path",
                                 Box::new(zed_actions::workspace::CopyRelativePath),
                             )
+                            .when(
+                                has_history || should_show_compare || clipboard_entries.is_some(),
+                                |menu| {
+                                    menu.separator()
+                                        .when(has_history, |menu| {
+                                            menu.action("View History", Box::new(git::FileHistory))
+                                        })
+                                        .when(should_show_compare, |menu| {
+                                            menu.action(
+                                                "Compare Marked Files",
+                                                Box::new(CompareMarkedFiles),
+                                            )
+                                        })
+                                        .when_some(clipboard_entries, |menu, entries| {
+                                            menu.extend(entries)
+                                        })
+                                },
+                            )
                             .when(has_git_repo, |menu| {
                                 menu.separator()
                                     .when(!is_dir && self.has_git_changes(entry_id), |menu| {
@@ -1336,19 +1359,6 @@ impl ProjectPanel {
                                         "Add to .git/info/exclude",
                                         Box::new(git::AddToGitInfoExclude),
                                     )
-                                    .when(has_history, |menu| {
-                                        menu.action("View History", Box::new(git::FileHistory))
-                                    })
-                                    .when(!is_dir, |menu| {
-                                        menu.action(
-                                            "Open File Permalink",
-                                            git::OpenFilePermalink.boxed_clone(),
-                                        )
-                                        .action(
-                                            "Copy File Permalink",
-                                            git::CopyFilePermalink.boxed_clone(),
-                                        )
-                                    })
                             })
                             .when(!should_hide_rename, |menu| {
                                 menu.separator().action("Rename", Box::new(Rename))
