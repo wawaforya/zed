@@ -495,7 +495,8 @@ TBD: Centered layout related settings
     "folder_indicator": "icon",     // Dir glyph: icon, chevron, both
     "git_status": true,             // Indicate new/updated files
     "indent_size": 20,              // Pixels for each successive indent
-    "auto_reveal_entries": true,    // Show file in panel when activating its buffer
+    "auto_reveal_entries": false,   // Expand folders and scroll to the active entry
+    "highlight_active_file": true,  // Highlight the active file when visible
     "auto_fold_dirs": true,         // Fold dirs with single subdir
     "bold_folder_labels": false,    // Show folder names with bold text
     "sticky_scroll": true,          // Stick parent directories at top of the project panel.

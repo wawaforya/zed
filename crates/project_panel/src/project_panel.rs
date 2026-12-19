@@ -785,29 +785,34 @@ impl ProjectPanel {
                 &project,
                 window,
                 |this, project, event, window, cx| match event {
-                    project::Event::ActiveEntryChanged(Some(entry_id)) => {
-                        if !this.custom_hidden.is_empty()
+                    project::Event::ActiveEntryChanged(entry_id) => {
+                        if let Some(entry_id) = entry_id
+                            && !this.custom_hidden.is_empty()
                             && let Some(id) = project.read(cx).worktree_id_for_entry(*entry_id, cx)
                             && this.custom_hidden.contains_key(&id)
                         {
                             this.last_custom_worktree = Some(id);
                         }
-                        if ProjectPanelSettings::get_global(cx).auto_reveal_entries {
+                        let settings = *ProjectPanelSettings::get_global(cx);
+                        if settings.highlight_active_file {
+                            cx.notify();
+                        }
+                        if !settings.auto_reveal_entries {
+                            return;
+                        }
+                        if let Some(entry_id) = entry_id {
                             this.reveal_entry(project.clone(), *entry_id, true, window, cx)
                                 .ok();
-                        }
-                    }
-                    project::Event::ActiveEntryChanged(None) => {
-                        let is_active_item_file_diff_view = this
+                        } else if this
                             .workspace
                             .upgrade()
-                            .and_then(|ws| ws.read(cx).active_item(cx))
-                            .map(|item| {
-                                item.act_as_type(TypeId::of::<FileDiffView>(), cx).is_some()
+                            .and_then(|workspace| {
+                                workspace.read(cx).active_item_as::<FileDiffView>(cx)
                             })
-                            .unwrap_or(false);
-                        if !is_active_item_file_diff_view {
+                            .is_none()
+                        {
                             this.marked_entries.clear();
+                            cx.notify();
                         }
                     }
                     project::Event::RevealInProjectPanel(entry_id) => {
@@ -6290,16 +6295,15 @@ impl ProjectPanel {
         let depth = details.depth;
         let worktree_id = details.worktree_id;
 
-        let bg_color = if is_marked {
-            item_colors.marked
+        let highlight_active_file = settings.highlight_active_file
+            && kind.is_file()
+            && self.project.read(cx).active_entry() == Some(entry_id);
+        let (bg_color, bg_hover_color) = if is_marked {
+            (item_colors.marked, item_colors.marked)
+        } else if highlight_active_file {
+            (cx.theme().colors().element_active, item_colors.hover)
         } else {
-            item_colors.default
-        };
-
-        let bg_hover_color = if is_marked {
-            item_colors.marked
-        } else {
-            item_colors.hover
+            (item_colors.default, item_colors.hover)
         };
 
         let validation_color_and_message = if show_editor {
@@ -6424,6 +6428,9 @@ impl ProjectPanel {
             .cursor_pointer()
             .rounded_none()
             .bg(bg_color)
+            .when(highlight_active_file, |row| {
+                row.debug_selector(|| "project-panel-active-file".into())
+            })
             .border_1()
             .border_r_2()
             .border_color(border_color)

@@ -857,12 +857,14 @@ pub struct ProjectPanelSettingsContent {
     ///
     /// Default: 20
     pub indent_size: Option<crate::PixelSetting>,
-    /// Whether to reveal it in the project panel automatically,
-    /// when a corresponding project entry becomes active.
-    /// Gitignored entries are never auto revealed.
+    /// Whether to expand folders, select the active entry, and scroll to it.
+    ///
+    /// Default: false
+    pub auto_reveal_entries: Option<bool>,
+    /// Whether to highlight the active file without expanding folders or scrolling.
     ///
     /// Default: true
-    pub auto_reveal_entries: Option<bool>,
+    pub highlight_active_file: Option<bool>,
     /// Whether to fold directories automatically
     /// when directory has only one directory inside.
     ///

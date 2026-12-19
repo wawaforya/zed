@@ -46,10 +46,9 @@ folders, add this binding to your keymap.
 
 ### Auto-reveal
 
-By default, switching to a file in the editor will automatically highlight it in the
-project panel and scroll it into view. This
-[auto-reveal behavior](./reference/all-settings.md#auto-reveal-entries) can be
-disabled with the `project_panel.auto_reveal_entries` setting.
+By default, the project panel highlights the active file without changing your selection or scrolling. If the file is inside a collapsed folder or out of view, the highlight appears when you expand the folder or scroll to the file. To turn off highlighting, set [`project_panel.highlight_active_file`](./reference/all-settings.md#highlight-active-file) to `false`.
+
+Use {#action pane::RevealInProjectPanel} to locate a file once. To expand folders, select the file, and scroll to it whenever you switch tabs, set [`project_panel.auto_reveal_entries`](./reference/all-settings.md#auto-reveal-entries) to `true`.
 
 ### Sticky Scroll
 
