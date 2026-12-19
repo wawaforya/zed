@@ -4843,6 +4843,11 @@ async fn test_collapse_all_entries_with_invisible_worktree(cx: &mut gpui::TestAp
 #[gpui::test]
 async fn test_new_file_move(cx: &mut gpui::TestAppContext) {
     init_test(cx);
+    cx.update(|cx| {
+        let mut settings = *ProjectPanelSettings::get_global(cx);
+        settings.auto_reveal_entries = true;
+        ProjectPanelSettings::override_global(settings, cx);
+    });
 
     let fs = FakeFs::new(cx.executor());
     fs.as_fake().insert_tree(path!("/root"), json!({})).await;
@@ -6600,6 +6605,165 @@ async fn test_drag_multiple_entries(cx: &mut gpui::TestAppContext) {
         find_project_entry(&panel, "root/folder3/helper.rs", cx).is_some(),
         "folder3/helper.rs should still be inside folder3"
     );
+}
+
+#[gpui::test]
+async fn test_highlight_active_file_preserves_scroll_and_selection(cx: &mut TestAppContext) {
+    init_test_with_editor(cx);
+    let (panel, mut cx) = open_panel_with_files(200, DockSide::Left, cx).await;
+    let cx = &mut cx;
+    let (workspace, project) = panel.read_with(cx, |panel, cx| {
+        let settings = ProjectPanelSettings::get_global(cx);
+        assert!(settings.highlight_active_file);
+        assert!(!settings.auto_reveal_entries);
+        (
+            panel.workspace.upgrade().expect("workspace"),
+            panel.project.clone(),
+        )
+    });
+    select_path_with_mark(&panel, "root/file_1.txt", cx);
+    select_path_with_mark(&panel, "root/file_2.txt", cx);
+    let selection = |cx: &VisualTestContext| {
+        panel.read_with(cx, |panel, _| {
+            (panel.selection, panel.marked_entries.clone())
+        })
+    };
+    let original = selection(cx);
+    assert_eq!(original.1.len(), 2);
+    let offset =
+        |cx: &VisualTestContext| panel.read_with(cx, |panel, _| panel.scroll_handle.offset());
+    let initial_offset = offset(cx);
+    for (path, visible) in [
+        (path!("/root/file_0.txt"), true),
+        (path!("/root/file_199.txt"), false),
+    ] {
+        let path = project.read_with(cx, |project, cx| {
+            project.find_project_path(path, cx).expect("file")
+        });
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(path, None, true, window, cx)
+            })
+            .await
+            .expect("editor");
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(editor.item_focus_handle(cx).contains_focused(window, cx)));
+        assert_eq!(
+            cx.debug_bounds("project-panel-active-file").is_some(),
+            visible
+        );
+        assert_eq!(selection(cx), original);
+        assert_eq!(offset(cx), initial_offset);
+    }
+    panel.update(cx, |panel, cx| {
+        let handle = &panel.scroll_handle;
+        handle.set_offset(point(px(0.), -handle.max_offset().y));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let end_offset = offset(cx);
+    assert!(end_offset.y < px(0.));
+    let row = cx
+        .debug_bounds("project-panel-active-file")
+        .expect("manually scrolled to active file");
+    assert!(panel.read_with(cx, |panel, _| {
+        panel.scroll_handle.viewport().contains(&row.center())
+    }));
+    workspace.update_in(cx, |workspace, window, cx| {
+        Editor::new_file(workspace, &Default::default(), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(project.read_with(cx, |project, _| project.active_entry().is_none()));
+    assert!(cx.debug_bounds("project-panel-active-file").is_none());
+    assert_eq!(selection(cx), original);
+    assert_eq!(offset(cx), end_offset);
+}
+
+#[gpui::test]
+async fn test_highlight_active_file_respects_folding_and_reveal_settings(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "folder": {"nested.txt": ""}, "other.txt": "",
+            ".zed": {"customization.toml": "[hidden]\nfiles = ['hidden.txt']"}, "hidden.txt": ""
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    let (root, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.open_panel::<ProjectPanel>(window, cx);
+        panel
+    });
+    cx.run_until_parked();
+    let nested = find_project_entry(&panel, "root/folder/nested.txt", cx).expect("nested file");
+    let hidden = find_project_entry(&panel, "root/hidden.txt", cx).expect("hidden file");
+    let other = find_project_entry(&panel, "root/other.txt", cx).expect("other file");
+    let activate = |entry, cx: &mut VisualTestContext| {
+        project.update(cx, |project, cx| {
+            let path = project.path_for_entry(entry, cx).expect("path");
+            project.set_active_path(Some(path), cx);
+        });
+        cx.run_until_parked();
+    };
+    let highlighted =
+        |cx: &mut VisualTestContext| cx.debug_bounds("project-panel-active-file").is_some();
+    let selected = |cx: &VisualTestContext| {
+        panel.read_with(cx, |panel, _| panel.selection.map(|s| s.entry_id))
+    };
+    let visible = |id, cx: &VisualTestContext| {
+        panel.read_with(cx, |panel, _| {
+            panel
+                .state
+                .visible_entries
+                .iter()
+                .any(|tree| tree.entries.iter().any(|entry| entry.id == id))
+        })
+    };
+    select_path(&panel, "root/other.txt", cx);
+    activate(other, cx);
+    assert!(highlighted(cx));
+    activate(nested, cx);
+    assert!(!highlighted(cx) && !visible(nested, cx));
+    assert_eq!(selected(cx), Some(other));
+    toggle_expand_dir(&panel, "root/folder", cx);
+    assert!(highlighted(cx));
+    activate(hidden, cx);
+    assert!(!highlighted(cx) && !visible(hidden, cx));
+    for (auto_reveal, highlight) in [(false, false), (true, false), (true, true)] {
+        if visible(nested, cx) {
+            toggle_expand_dir(&panel, "root/folder", cx);
+        }
+        panel.update(cx, |_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let settings = settings.project_panel.get_or_insert_default();
+                    settings.auto_reveal_entries = Some(auto_reveal);
+                    settings.highlight_active_file = Some(highlight);
+                });
+            });
+        });
+        activate(other, cx);
+        assert_eq!(highlighted(cx), highlight);
+        activate(nested, cx);
+        assert_eq!(visible(nested, cx), auto_reveal);
+        assert_eq!(selected(cx) == Some(nested), auto_reveal);
+        assert_eq!(highlighted(cx), highlight && auto_reveal);
+        activate(hidden, cx);
+        assert!(!visible(hidden, cx));
+    }
+    project.update(cx, |_, cx| {
+        cx.emit(project::Event::RevealInProjectPanel(hidden))
+    });
+    cx.run_until_parked();
+    assert!(visible(hidden, cx) && highlighted(cx));
+    assert_eq!(selected(cx), Some(hidden));
 }
 
 #[gpui::test]

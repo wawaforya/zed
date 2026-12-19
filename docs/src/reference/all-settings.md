@@ -6657,7 +6657,8 @@ See [Changing Vim Mode Settings](../vim.md#changing-vim-mode-settings) for a mor
     "folder_indicator": "icon",
     "git_status": true,
     "indent_size": 20,
-    "auto_reveal_entries": true,
+    "auto_reveal_entries": false,
+    "highlight_active_file": true,
     "auto_fold_dirs": true,
     "bold_folder_labels": false,
     "drag_and_drop": true,
@@ -6796,9 +6797,9 @@ These settings belong inside the `project_panel` object.
 
 ### Auto Reveal Entries
 
-- Description: Whether to reveal it in the project panel automatically, when a corresponding project entry becomes active. Gitignored entries are never auto revealed.
+- Description: Expand folders, select the active entry, and scroll to it in the project panel. Zed does not expand folders to reveal ignored files automatically.
 - Setting: `auto_reveal_entries`
-- Default: `true`
+- Default: `false`
 
 **Options**
 
@@ -6818,6 +6819,23 @@ These settings belong inside the `project_panel` object.
 {
   "project_panel": {
     "auto_reveal_entries": false
+  }
+}
+```
+
+### Highlight Active File
+
+- Description: Highlight the active file when its row is visible in the project panel. Highlighting does not expand folders, scroll the tree, or change your selection.
+- Setting: `highlight_active_file`
+- Default: `true`
+
+If you expand a folder or scroll to the active file, the highlight appears without switching tabs. To keep the tree in place, leave `auto_reveal_entries` off. You can still use **Reveal in Project Panel** to locate a file.
+
+```json [settings]
+{
+  "project_panel": {
+    "auto_reveal_entries": false,
+    "highlight_active_file": true
   }
 }
 ```

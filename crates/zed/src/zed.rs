@@ -4379,6 +4379,16 @@ mod tests {
     #[gpui::test]
     async fn test_open_paths(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .project_panel
+                        .get_or_insert_default()
+                        .auto_reveal_entries = Some(true);
+                });
+            });
+        });
 
         app_state
             .fs
