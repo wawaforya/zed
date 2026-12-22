@@ -1319,9 +1319,19 @@ impl Editor {
         kind: GotoDefinitionKind,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Vec<Location>>>> {
-        let provider = self.semantics_provider.clone()?;
         let head = self.definition_query_offset(cx);
         let (buffer, head) = self.buffer.read(cx).text_anchor_for_position(head, cx)?;
+        self.definition_locations_at(kind, buffer, head, cx)
+    }
+
+    pub(super) fn definition_locations_at(
+        &self,
+        kind: GotoDefinitionKind,
+        buffer: Entity<Buffer>,
+        head: text::Anchor,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<Vec<Location>>>> {
+        let provider = self.semantics_provider.as_ref()?;
         let definitions = provider.definitions(&buffer, head, kind, cx)?;
         Some(cx.spawn(async move |editor, cx| {
             let definitions = definitions.await?.unwrap_or_default();
@@ -1354,10 +1364,22 @@ impl Editor {
             .head();
 
         let (buffer, head) = multi_buffer.text_anchor_for_position(head, cx)?;
-        let references = project.update(cx, |project, cx| project.references(&buffer, head, cx));
-        // Keep every reference, including the one under the cursor, to match the
-        // default `find_all_references` multibuffer (`always_open_multibuffer`).
-        Some(cx.spawn(async move |_, _| Ok(references.await?.unwrap_or_default())))
+        Some(Self::reference_locations_at(
+            project, &buffer, head, true, cx,
+        ))
+    }
+
+    pub(super) fn reference_locations_at(
+        project: &Entity<Project>,
+        buffer: &Entity<Buffer>,
+        head: text::Anchor,
+        include_declaration: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<Location>>> {
+        let references = project.update(cx, |project, cx| {
+            project.references_with_declaration(buffer, head, include_declaration, cx)
+        });
+        cx.spawn(async move |_, _| Ok(references.await?.unwrap_or_default()))
     }
 
     pub fn find_all_references(
@@ -2445,7 +2467,7 @@ impl Editor {
         })
     }
 
-    fn compute_target_location(
+    pub(super) fn compute_target_location(
         &self,
         lsp_location: lsp::Location,
         server_id: LanguageServerId,

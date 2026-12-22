@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use collections::{HashMap, HashSet};
 use futures::{StreamExt as _, stream::FuturesUnordered};
@@ -6,9 +6,14 @@ use gpui::{MouseButton, SharedString, Task, TaskExt, WeakEntity};
 use itertools::Itertools;
 use language::{BufferId, ClientCommand};
 use multi_buffer::{Anchor, BufferOffset, MultiBufferRow, MultiBufferSnapshot, ToPoint as _};
-use project::{CodeAction, TaskSourceKind, lsp_store::code_lens::CodeLensActions};
+pub use project::lsp_store::code_lens_counts::CodeLensTarget;
+use project::lsp_store::code_lens_counts::{CountScope, navigation_target, symbol_position};
+use project::{
+    CodeAction, Location, LspAction, TaskSourceKind, lsp_store::code_lens::CodeLensActions,
+};
 use task::TaskContext;
 use text::ToOffset as _;
+use util::ResultExt as _;
 
 use ui::{Context, Window, div, prelude::*};
 
@@ -20,7 +25,6 @@ use crate::{
     runnables::RunnableTaskStatus,
 };
 
-static EMPTY_LENS_FALLBACK_TITLE: SharedString = SharedString::new_static("0 references");
 const CODE_LENS_SEPARATOR: &str = " | ";
 
 #[derive(Clone, Debug)]
@@ -46,6 +50,9 @@ pub(super) struct CodeLensState {
     pub(super) blocks: HashMap<BufferId, Vec<CodeLensBlock>>,
     actions: HashMap<BufferId, CodeLensActions>,
     resolve_task: Task<()>,
+    count_task: Option<Task<()>>,
+    count_after: Option<gpui::Instant>,
+    inactive: bool,
 }
 
 impl Default for CodeLensState {
@@ -54,9 +61,24 @@ impl Default for CodeLensState {
             blocks: HashMap::default(),
             actions: HashMap::default(),
             resolve_task: Task::ready(()),
+            count_task: None,
+            count_after: None,
+            inactive: false,
         }
     }
 }
+
+type OpenCodeLensPicker = fn(
+    CodeLensTarget,
+    Task<anyhow::Result<Vec<Location>>>,
+    &gpui::Entity<workspace::Workspace>,
+    &mut Window,
+    &mut Context<Editor>,
+) -> Task<()>;
+
+pub struct CodeLensPicker(pub OpenCodeLensPicker);
+
+impl gpui::Global for CodeLensPicker {}
 
 pub(super) fn try_handle_client_command(
     action: &CodeAction,
@@ -211,6 +233,90 @@ fn try_show_references(
 }
 
 impl Editor {
+    pub(super) fn try_open_code_lens_picker(
+        &mut self,
+        action: &CodeAction,
+        workspace: &gpui::Entity<workspace::Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let LspAction::CodeLens(lens) = &action.lsp_action else {
+            return false;
+        };
+        let Some(command) = &lens.command else {
+            return false;
+        };
+        let Some(target) = navigation_target(command) else {
+            return false;
+        };
+        let Some(&CodeLensPicker(open_picker)) = cx.try_global::<CodeLensPicker>() else {
+            return false;
+        };
+        let Some(buffer) = self.buffer.read(cx).buffer(action.range.start.buffer_id) else {
+            return true;
+        };
+        let arguments = command.arguments.as_deref().unwrap_or_default();
+        let position = symbol_position(action, &buffer.read(cx).snapshot());
+
+        let query = match target {
+            CodeLensTarget::References => {
+                let project = workspace.read(cx).project().clone();
+                Some(Self::reference_locations_at(
+                    &project, &buffer, position, false, cx,
+                ))
+            }
+            CodeLensTarget::Implementations => self.definition_locations_at(
+                crate::GotoDefinitionKind::Implementation,
+                buffer.clone(),
+                position,
+                cx,
+            ),
+            CodeLensTarget::Locations => None,
+        };
+        let server_id = action.server_id;
+        let supplied_locations = arguments.get(2).filter(|value| value.is_array()).cloned();
+        let locations = cx.spawn_in(window, async move |editor, cx| {
+            let mut locations = match query {
+                Some(query) => query.await?,
+                None => Vec::new(),
+            };
+            if locations.is_empty()
+                && let Some(value) = supplied_locations
+            {
+                let targets = serde_json::from_value::<Vec<lsp::Location>>(value)?;
+                let tasks = editor.update_in(cx, |editor, window, cx| {
+                    targets
+                        .into_iter()
+                        .map(|target| editor.compute_target_location(target, server_id, window, cx))
+                        .collect::<Vec<_>>()
+                })?;
+                locations.extend(
+                    futures::future::try_join_all(tasks)
+                        .await?
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+            if target != CodeLensTarget::Locations {
+                buffer.read_with(cx, |buffer_state, _| {
+                    let offset = position.to_offset(buffer_state);
+                    locations.retain(|location| {
+                        if location.buffer != buffer {
+                            return true;
+                        }
+                        let start = location.range.start.to_offset(buffer_state);
+                        offset < start
+                            || (offset > start
+                                && offset >= location.range.end.to_offset(buffer_state))
+                    });
+                });
+            }
+            Ok(locations)
+        });
+        self.code_lens_navigation = Some(open_picker(target, locations, workspace, window, cx));
+        true
+    }
+
     pub(super) fn refresh_code_lenses(
         &mut self,
         for_buffer: Option<BufferId>,
@@ -224,6 +330,9 @@ impl Editor {
             return;
         };
 
+        if let Some(state) = self.code_lens.as_mut() {
+            state.count_task = None;
+        }
         let buffers_to_query = self.lsp_data_buffers(for_buffer, cx);
         if buffers_to_query.is_empty() {
             return;
@@ -253,13 +362,12 @@ impl Editor {
                     };
 
                     let actions = match task.await {
-                        Ok(Some(actions)) => actions,
-                        Ok(None) => return,
+                        Ok(actions) => actions.unwrap_or_default(),
                         Err(error) => {
                             log::error!(
                                 "Failed to fetch code lenses for buffer {buffer_id:?}: {error:#}"
                             );
-                            return;
+                            CodeLensActions::default()
                         }
                     };
                     editor
@@ -278,8 +386,7 @@ impl Editor {
     ///
     /// Lenses without a command cannot be rendered, as it's the only textual data in the [`lsp::CodeLens`].
     /// Worst case, we can know it only after asynchronously issuing a resolve request to the server.
-    /// To avoid flickering during typing, keep a placeholder block for each lens and replace it with a resolved command's block when available,
-    /// or with a synthetic "0 references" title if the server resolve did not return a command.
+    /// Keep a placeholder while resolving, but never present an absent command as a zero count.
     ///
     /// Also keep the old block until the fresh resolve lands, to avoid flickering during typing.
     fn apply_lens_actions_for_buffer(
@@ -290,7 +397,17 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let mut all_lenses = Vec::new();
+        let Some(buffer_snapshot) = snapshot.buffer_for_id(buffer_id) else {
+            return;
+        };
+        let mut shown = HashSet::default();
         for (_, action) in actions.iter().sorted_by_key(|(id, _)| **id) {
+            if let Some(key) =
+                project::lsp_store::code_lens_counts::count_key(action, buffer_snapshot)
+                && !shown.insert(key)
+            {
+                continue;
+            }
             let Some(position) = snapshot.anchor_in_excerpt(action.range.start) else {
                 continue;
             };
@@ -298,8 +415,11 @@ impl Editor {
                 let title = lens
                     .command
                     .as_ref()
-                    .filter(|cmd| !cmd.title.is_empty())
+                    .filter(|cmd| !cmd.title.trim().is_empty())
                     .map(|cmd| SharedString::from(&cmd.title));
+                if title.is_none() && action.resolved {
+                    continue;
+                }
                 all_lenses.push((
                     position,
                     CodeLensItem {
@@ -334,16 +454,12 @@ impl Editor {
                 .items
                 .iter()
                 .all(|item| item.title.is_none() && !item.action.resolved);
-            let old_has_rendered = old
-                .line
-                .items
-                .iter()
-                .any(|item| displayed_title(item).is_some());
+            let old_has_rendered = old.line.items.iter().any(|item| item.title.is_some());
             if new_all_pending && old_has_rendered {
                 kept_blocks.push(old);
                 continue;
             }
-            if rendered_text_matches(&old.line, &new_line) {
+            if rendered_lenses_match(&old.line, &new_line) {
                 kept_blocks.push(old);
             } else {
                 let mut updated = old;
@@ -396,11 +512,8 @@ impl Editor {
         }
 
         let code_lens = self.code_lens.get_or_insert_with(CodeLensState::default);
-        if actions.is_empty() {
-            code_lens.actions.remove(&buffer_id);
-        } else {
-            code_lens.actions.insert(buffer_id, actions);
-        }
+        // An empty native response still marks this buffer as ready for supplemental lenses.
+        code_lens.actions.insert(buffer_id, actions);
         if kept_blocks.is_empty() {
             code_lens.blocks.remove(&buffer_id);
         } else {
@@ -414,10 +527,22 @@ impl Editor {
             return false;
         };
         let lsp_store = project.read(cx).lsp_store().read(cx);
-        lsp_store
-            .lsp_server_capabilities
-            .values()
-            .any(|caps| caps.code_lens_provider.is_some())
+        lsp_store.lsp_server_capabilities.values().any(|caps| {
+            caps.code_lens_provider.is_some()
+                || (matches!(
+                    caps.document_symbol_provider,
+                    Some(lsp::OneOf::Left(true) | lsp::OneOf::Right(_))
+                ) && (matches!(
+                    caps.references_provider,
+                    Some(lsp::OneOf::Left(true) | lsp::OneOf::Right(_))
+                ) || matches!(
+                    caps.implementation_provider,
+                    Some(
+                        lsp::ImplementationProviderCapability::Simple(true)
+                            | lsp::ImplementationProviderCapability::Options(_)
+                    )
+                )))
+        })
     }
 
     pub fn code_lens_enabled(&self) -> bool {
@@ -491,10 +616,12 @@ impl Editor {
             }
         }
         if pending_resolves.is_empty() {
+            self.schedule_code_lens_counts(cx);
             return;
         }
 
         let code_lens = self.code_lens.get_or_insert_with(CodeLensState::default);
+        code_lens.count_task = None;
         code_lens.resolve_task = cx.spawn(async move |editor, cx| {
             let mut resolves_in_progress = pending_resolves
                 .into_iter()
@@ -522,7 +649,150 @@ impl Editor {
                     })
                     .ok();
             }
+            editor
+                .update(cx, |editor, cx| editor.schedule_code_lens_counts(cx))
+                .ok();
         });
+    }
+
+    pub(super) fn pause_code_lens_counts(&mut self) {
+        if let Some(state) = self.code_lens.as_mut() {
+            state.inactive = true;
+            state.count_task = None;
+        }
+        self.code_lens_navigation = None;
+    }
+
+    pub(super) fn resume_code_lens_counts(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.code_lens.as_mut()
+            && state.inactive
+        {
+            state.inactive = false;
+            self.resolve_visible_code_lenses(cx);
+        }
+    }
+
+    pub(super) fn defer_code_lens_counts_after_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.code_lens.as_mut() {
+            state.count_task = None;
+            state.count_after = Some(cx.background_executor().now() + Duration::from_millis(800));
+        }
+    }
+
+    fn visible_code_lens_ranges(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> HashMap<BufferId, Vec<std::ops::Range<usize>>> {
+        let display = self.display_snapshot(cx);
+        let snapshot = display.buffer_snapshot();
+        let viewport = self.multi_buffer_visible_range(&display, cx);
+        let mut visible = HashMap::<_, Vec<_>>::default();
+        let mut add_range = |start, end| {
+            if start >= end {
+                return;
+            }
+            for (buffer, range, _) in snapshot.range_to_buffer_ranges(start..end) {
+                if !range.is_empty() {
+                    visible
+                        .entry(buffer.remote_id())
+                        .or_default()
+                        .push(range.start.0..range.end.0);
+                }
+            }
+        };
+        // A single folded row can cover thousands of declarations in the source buffer.
+        let mut start = viewport.start;
+        for fold in display.folds_in_range(viewport.clone()) {
+            add_range(start, fold.range.start.to_point(snapshot).min(viewport.end));
+            start = start.max(fold.range.end.to_point(snapshot));
+        }
+        add_range(start, viewport.end);
+        visible
+    }
+
+    fn schedule_code_lens_counts(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.code_lens.as_mut().filter(|state| !state.inactive) else {
+            return;
+        };
+        let now = cx.background_executor().now();
+        let delay = state
+            .count_after
+            .filter(|deadline| *deadline > now)
+            .map(|deadline| deadline - now)
+            .unwrap_or_default()
+            .max(Duration::from_millis(200));
+        state.count_task = Some(cx.spawn(async move |editor, cx| {
+            cx.background_executor().timer(delay).await;
+            let Ok(tasks) = editor.update(cx, |editor, cx| {
+                let visible = editor.visible_code_lens_ranges(cx);
+                let tasks = FuturesUnordered::new();
+                let Some(project) = editor.project() else {
+                    return tasks;
+                };
+                let store = project.read(cx).lsp_store();
+                for (id, ranges) in visible {
+                    let Some(buffer) = editor.buffer.read(cx).buffer(id) else {
+                        continue;
+                    };
+                    let Some(native) = editor
+                        .code_lens
+                        .as_ref()
+                        .and_then(|state| state.actions.get(&id))
+                    else {
+                        continue;
+                    };
+                    let version = buffer.read(cx).version();
+                    let task = store.update(cx, |store, cx| {
+                        store.supplemental_code_lenses(
+                            &buffer,
+                            CountScope::Visible(ranges.clone()),
+                            native,
+                            cx,
+                        )
+                    });
+                    tasks.push(async move { (buffer, version, ranges, task.await) });
+                }
+                tasks
+            }) else {
+                return;
+            };
+            let mut tasks = tasks;
+            while let Some((buffer, version, ranges, result)) = tasks.next().await {
+                let Some(counts) = result.log_err() else {
+                    continue;
+                };
+                if editor
+                    .update(cx, |editor, cx| {
+                        if buffer.read(cx).version() != version {
+                            return;
+                        }
+                        let id = buffer.read(cx).remote_id();
+                        let Some(previous) = editor
+                            .code_lens
+                            .as_ref()
+                            .and_then(|state| state.actions.get(&id))
+                        else {
+                            return;
+                        };
+                        let mut actions = previous.clone();
+                        actions.retain(|key, action| {
+                            !key.is_supplemental()
+                                || !ranges.iter().any(|range| {
+                                    range.contains(&action.range.start.to_offset(buffer.read(cx)))
+                                })
+                        });
+                        actions.extend(counts);
+                        if actions != *previous {
+                            let snapshot = editor.buffer.read(cx).snapshot(cx);
+                            editor.apply_lens_actions_for_buffer(id, actions, &snapshot, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }));
     }
 
     pub(super) fn remove_invalid_code_lenses(
@@ -566,6 +836,7 @@ impl Editor {
     }
 
     pub(super) fn clear_code_lenses(&mut self, cx: &mut Context<Self>) {
+        self.code_lens_navigation = None;
         if let Some(code_lens) = self.code_lens.take() {
             let all_blocks = code_lens
                 .blocks
@@ -582,26 +853,14 @@ impl Editor {
     }
 }
 
-/// Whether two lens lines would render the same on screen — same indent
-/// and same titles in the same order. Used to skip recreating a renderer
-/// (and thus a click handler) when nothing about the displayed line
-/// changed; the captured [`CodeAction`] inside the existing renderer keeps
-/// pointing at the right spot because its anchors track buffer edits.
-fn rendered_text_matches(a: &CodeLensLine, b: &CodeLensLine) -> bool {
+/// The renderer captures the command, so an unchanged count can still need a new click target.
+fn rendered_lenses_match(a: &CodeLensLine, b: &CodeLensLine) -> bool {
     a.indent_column == b.indent_column
         && a.items.len() == b.items.len()
         && a.items
             .iter()
             .zip(&b.items)
-            .all(|(x, y)| displayed_title(x) == displayed_title(y))
-}
-
-/// Text rendered for a code lens item, or `None` if it should not render
-/// (placeholder while resolve is in flight).
-fn displayed_title(item: &CodeLensItem) -> Option<&SharedString> {
-    item.title
-        .as_ref()
-        .or_else(|| item.action.resolved.then_some(&EMPTY_LENS_FALLBACK_TITLE))
+            .all(|(x, y)| x.action == y.action && x.title == y.title)
 }
 
 fn group_lenses_by_row(
@@ -634,7 +893,7 @@ fn build_code_lens_renderer(line: CodeLensLine, editor: WeakEntity<Editor>) -> R
             .items
             .iter()
             .filter_map(|item| {
-                let title = displayed_title(item)?;
+                let title = item.title.as_ref()?;
                 let action = item.title.is_some().then(|| item.action.clone());
                 Some((title, action))
             })
@@ -663,6 +922,7 @@ fn build_code_lens_renderer(line: CodeLensLine, editor: WeakEntity<Editor>) -> R
             children.push(
                 div()
                     .id(ElementId::from(i))
+                    .debug_selector(|| format!("code-lens-{title}"))
                     .font(font.clone())
                     .text_size(font_size)
                     .text_color(code_lens_color)
@@ -684,6 +944,13 @@ fn build_code_lens_renderer(line: CodeLensLine, editor: WeakEntity<Editor>) -> R
                                 move |_event, window, cx| {
                                     if let Some(editor) = editor_handle.upgrade() {
                                         editor.update(cx, |editor, cx| {
+                                            if let Some(workspace) = editor.workspace()
+                                                && editor.try_open_code_lens_picker(
+                                                    &action, &workspace, window, cx,
+                                                )
+                                            {
+                                                return;
+                                            }
                                             editor.change_selections(
                                                 SelectionEffects::default(),
                                                 window,
@@ -755,7 +1022,7 @@ mod tests {
     use multi_buffer::{MultiBuffer, MultiBufferRow, PathKey, ToPoint as _};
     use text::Point;
 
-    use super::{CODE_LENS_SEPARATOR, displayed_title};
+    use super::CODE_LENS_SEPARATOR;
     use crate::{
         DisplayRow, Editor, LSP_REQUEST_DEBOUNCE_TIMEOUT,
         display_map::Block,
@@ -763,6 +1030,300 @@ mod tests {
         scroll::ScrollAnchor,
         test::{build_editor_with_project, editor_lsp_test_context::EditorLspTestContext},
     };
+
+    #[test]
+    fn test_code_lens_navigation_commands() {
+        use super::CodeLensTarget::{Implementations, Locations, References};
+
+        for (name, title, target) in [
+            ("roslyn.client.peekReferences", "99+ references", References),
+            ("java.show.references", "1 reference", References),
+            (
+                "java.show.implementations",
+                "2 implementations",
+                Implementations,
+            ),
+            ("pyrefly.showReferences", "1 reference", References),
+            ("lua.showReferences", "2 个引用", References),
+            ("", "2 个引用", References),
+            ("editor.action.showReferences", "2 references", References),
+            (
+                "editor.action.showReferences",
+                "1 implementation",
+                Implementations,
+            ),
+            (
+                "rust-analyzer.showReferences",
+                "2 implementations",
+                Implementations,
+            ),
+            ("rust-analyzer.showReferences", "1 reference", References),
+            ("editor.action.peekLocations", "3 calls", Locations),
+            ("cquery.showReferences", "2 derived", Locations),
+        ] {
+            let command = lsp::Command::new(title.into(), name.into(), None);
+            assert_eq!(super::navigation_target(&command), Some(target), "{name}");
+        }
+        for name in [
+            "dotnet.test.run",
+            "rust-analyzer.runSingle",
+            "gopls.run_tests",
+            "pyrefly.runTest",
+            "custom.run",
+        ] {
+            let command = lsp::Command::new("Run Test".into(), name.into(), None);
+            assert_eq!(super::navigation_target(&command), None, "{name}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_code_lens_supplements_visible_symbols_without_native_lenses(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        init_test(cx, |_| {});
+        update_test_editor_settings(cx, &|settings| settings.code_lens = Some(CodeLens::On));
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                references_provider: Some(lsp::OneOf::Left(true)),
+                implementation_provider: Some(lsp::ImplementationProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        let references = Arc::new(AtomicUsize::new(0));
+        let implementations = Arc::new(AtomicUsize::new(0));
+        cx.lsp
+            .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(|_, _| async {
+                let symbol = |name: &str, kind, line, column| {
+                    let range = lsp::Range::new(
+                        lsp::Position::new(line, column),
+                        lsp::Position::new(line, column + name.len() as u32),
+                    );
+                    serde_json::from_value(serde_json::json!({
+                        "name": name, "kind": kind, "range": range, "selectionRange": range
+                    }))
+                    .expect("valid document symbol")
+                };
+                Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![
+                    symbol("Foo", lsp::SymbolKind::INTERFACE, 0, 6),
+                    symbol("bar", lsp::SymbolKind::FUNCTION, 1, 3),
+                    symbol("BAZ", lsp::SymbolKind::CONSTANT, 2, 6),
+                    symbol("end", lsp::SymbolKind::FUNCTION, 203, 3),
+                ])))
+            });
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>({
+                let references = references.clone();
+                move |params, _| {
+                    assert!(!params.context.include_declaration);
+                    let source = params.text_document_position;
+                    assert!(matches!(source.position.line, 0 | 1 | 203));
+                    references.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let own = lsp::Location::new(
+                            source.text_document.uri,
+                            lsp::Range::new(
+                                source.position,
+                                lsp::Position::new(
+                                    source.position.line,
+                                    source.position.character + 3,
+                                ),
+                            ),
+                        );
+                        let mut locations = vec![own];
+                        if source.position.line == 1 {
+                            let other = lsp::Location::new(
+                                "file:///not-loaded.rs".parse().expect("file URI"),
+                                lsp::Range::default(),
+                            );
+                            locations.extend([other.clone(), other]);
+                        }
+                        Ok(Some(locations))
+                    }
+                }
+            });
+        cx.lsp
+            .set_request_handler::<lsp::request::GotoImplementation, _, _>({
+                let implementations = implementations.clone();
+                move |params, _| {
+                    assert_eq!(
+                        params.text_document_position_params.position,
+                        lsp::Position::new(0, 6)
+                    );
+                    implementations.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(Some(lsp::GotoDefinitionResponse::Array(Vec::new()))) }
+                }
+            });
+        cx.set_state(&format!(
+            "trait Foˇo {{}}\nfn bar() {{}}\nconst BAZ: i32 = 1;\n{}fn end() {{}}",
+            "\n".repeat(200)
+        ));
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        }
+        cx.editor(|editor, _, cx| {
+            assert_eq!(
+                code_lens_assertion_text(editor, cx),
+                indoc! {"
+                Lenses: 0 references | 0 implementations
+                Line 1: trait Foo {}
+
+                Lenses: 1 reference
+                Line 2: fn bar() {}
+            "}
+            );
+        });
+        cx.update_editor(|editor, _, cx| editor.resolve_visible_code_lenses(cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        assert_eq!(references.load(Ordering::SeqCst), 2);
+        assert_eq!(implementations.load(Ordering::SeqCst), 1);
+        cx.update_editor(|editor, window, cx| {
+            editor.move_to_end(&crate::actions::MoveToEnd, window, cx);
+        });
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        }
+        assert_eq!(references.load(Ordering::SeqCst), 3);
+        cx.editor(|editor, _, cx| {
+            assert!(code_lens_assertion_text(editor, cx).contains("Line 204: fn end() {}"));
+        });
+        cx.set_state("trait Foˇo {}\nfn bar() {}\nconst BAZ: i32 = 1;");
+        cx.update_editor(|editor, window, cx| {
+            editor.fold_ranges(vec![Point::new(0, 11)..Point::new(2, 0)], false, window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        assert_eq!(references.load(Ordering::SeqCst), 3);
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        assert_eq!(references.load(Ordering::SeqCst), 4);
+        assert_eq!(implementations.load(Ordering::SeqCst), 2);
+        cx.update_editor(|editor, _, cx| {
+            editor.unfold_ranges(&[Point::new(0, 11)..Point::new(2, 0)], true, false, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        assert_eq!(references.load(Ordering::SeqCst), 5);
+        cx.update_editor(|editor, window, cx| {
+            editor.toggle_code_lens(false, window, cx);
+            assert!(!editor.code_lens_enabled());
+            assert_eq!(code_lens_assertion_text(editor, cx), "\n");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_code_lens_only_queries_missing_counts(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        update_test_editor_settings(cx, &|settings| settings.code_lens = Some(CodeLens::On));
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                code_lens_provider: Some(lsp::CodeLensOptions {
+                    resolve_provider: Some(true),
+                }),
+                document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                references_provider: Some(lsp::OneOf::Left(true)),
+                implementation_provider: Some(lsp::ImplementationProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        let name = lsp::Range::new(lsp::Position::new(0, 6), lsp::Position::new(0, 9));
+        cx.lsp
+            .set_request_handler::<lsp::request::CodeLensRequest, _, _>(move |_, _| async move {
+                Ok(Some(vec![
+                    lsp::CodeLens {
+                        range: name,
+                        command: None,
+                        data: None
+                    };
+                    2
+                ]))
+            });
+        cx.lsp
+            .set_request_handler::<lsp::request::CodeLensResolve, _, _>(|lens, _| async move {
+                Ok(lsp::CodeLens {
+                    command: Some(lsp::Command::new(
+                        "7 references".into(),
+                        "rust-analyzer.showReferences".into(),
+                        None,
+                    )),
+                    ..lens
+                })
+            });
+        cx.lsp.set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(move |_, _| async move {
+            let symbol = serde_json::from_value(serde_json::json!({
+                "name": "Foo", "kind": lsp::SymbolKind::INTERFACE,
+                "range": name, "selectionRange": name,
+                "children": [{"name":"bar", "kind":lsp::SymbolKind::FUNCTION,
+                    "range": {"start":{"line":0,"character":12},"end":{"line":0,"character":21}},
+                    "selectionRange": {"start":{"line":0,"character":15},"end":{"line":0,"character":18}}
+                }]
+            }))?;
+            Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![symbol])))
+        });
+        let queried = Arc::new(Mutex::new(Vec::new()));
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>({
+                let queried = queried.clone();
+                move |params, _| {
+                    queried
+                        .lock()
+                        .expect("query log")
+                        .push(params.text_document_position.position.character);
+                    async { anyhow::bail!("index not ready") }
+                }
+            });
+        cx.lsp
+            .set_request_handler::<lsp::request::GotoImplementation, _, _>(
+                move |params, _| async move {
+                    assert_eq!(params.text_document_position_params.position, name.start);
+                    let mut link = lsp::LocationLink {
+                        origin_selection_range: None,
+                        target_uri: params.text_document_position_params.text_document.uri,
+                        target_range: name,
+                        target_selection_range: name,
+                    };
+                    let own = link.clone();
+                    link.target_uri = "file:///unopened.rs".parse().expect("file URI");
+                    Ok(Some(lsp::GotoDefinitionResponse::Link(vec![
+                        own,
+                        link.clone(),
+                        link,
+                    ])))
+                },
+            );
+        cx.set_state("trait Foˇo { fn bar(); }");
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        }
+        cx.editor(|editor, _, cx| {
+            assert_eq!(
+                code_lens_assertion_text(editor, cx),
+                indoc! {"
+                Lenses: 7 references | 1 implementation
+                Line 1: trait Foo { fn bar(); }
+            "}
+            );
+            let project = editor.project().expect("project");
+            let project = project.read(cx);
+            assert_eq!(project.buffer_store().read(cx).buffers().count(), 1);
+        });
+        assert_eq!(*queried.lock().expect("query log"), [15]);
+    }
 
     #[gpui::test]
     async fn test_code_lens_blocks(cx: &mut TestAppContext) {
@@ -1308,9 +1869,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_code_lens_placeholder_kept_when_resolve_yields_empty_title(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_code_lens_hides_empty_resolved_title(cx: &mut TestAppContext) {
         init_test(cx, |_| {});
         update_test_editor_settings(cx, &|settings| {
             settings.code_lens = Some(CodeLens::On);
@@ -1359,14 +1918,7 @@ mod tests {
         cx.run_until_parked();
 
         cx.editor(|editor, _, cx| {
-            assert_eq!(
-                code_lens_assertion_text(editor, cx),
-                indoc! {r#"
-                    Lenses: 0 references
-                    Line 1: function hello() {}
-                "#},
-                "lens resolved to an empty title should fall back to the synthetic label"
-            );
+            assert_eq!(code_lens_assertion_text(editor, cx), "\n");
         });
     }
 
@@ -1469,9 +2021,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_code_lens_placeholder_kept_when_resolve_yields_no_command(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_code_lens_hides_missing_resolved_command(cx: &mut TestAppContext) {
         init_test(cx, |_| {});
         update_test_editor_settings(cx, &|settings| {
             settings.code_lens = Some(CodeLens::On);
@@ -1514,14 +2064,7 @@ mod tests {
         cx.run_until_parked();
 
         cx.editor(|editor, _, cx| {
-            assert_eq!(
-                code_lens_assertion_text(editor, cx),
-                indoc! {r#"
-                    Lenses: 0 references
-                    Line 1: function hello() {}
-                "#},
-                "lens resolved without a command should fall back to the synthetic label"
-            );
+            assert_eq!(code_lens_assertion_text(editor, cx), "\n");
         });
     }
 
@@ -1946,7 +2489,14 @@ mod tests {
                             let resolve_receiver = resolve_receiver.clone();
                             async move {
                                 resolve_receiver.await.unwrap();
-                                Ok(lens)
+                                Ok(lsp::CodeLens {
+                                    command: Some(lsp::Command::new(
+                                        "0 references".into(),
+                                        "references".into(),
+                                        None,
+                                    )),
+                                    ..lens
+                                })
                             }
                         },
                     );
@@ -2161,7 +2711,8 @@ mod tests {
                     .items
                     .iter()
                     .map(|item| {
-                        displayed_title(item)
+                        item.title
+                            .as_ref()
                             .map(|title| title.to_string())
                             .unwrap_or_else(|| "<placeholder>".to_string())
                     })

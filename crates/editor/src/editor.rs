@@ -81,6 +81,7 @@ mod sequential_guid;
 pub(crate) use actions::*;
 pub use clipboard::ClipboardSelection;
 pub use code_actions::CodeActionProvider;
+pub use code_lens::{CodeLensPicker, CodeLensTarget};
 use collections::TypeIdHashMap;
 pub use completions::CompletionProvider;
 #[cfg(test)]
@@ -1232,6 +1233,7 @@ pub struct Editor {
     selection_drag_state: SelectionDragState,
     colors: Option<LspColorData>,
     code_lens: Option<CodeLensState>,
+    code_lens_navigation: Option<Task<()>>,
     post_scroll_update: Task<()>,
     use_document_folding_ranges: bool,
     inlay_hints: Option<LspInlayHintData>,
@@ -2593,6 +2595,7 @@ impl Editor {
             offscreen_lsp_data_tasks: HashMap::default(),
             colors: None,
             code_lens: None,
+            code_lens_navigation: None,
             use_document_folding_ranges: false,
             inlay_hints: None,
             next_color_inlay_id: 0,
@@ -10223,6 +10226,7 @@ impl Editor {
                 self.scrollbar_marker_state.dirty = true;
                 self.active_indent_guides_state.dirty = true;
                 self.fit_gutter_line_number_width(false, cx);
+                self.defer_code_lens_counts_after_edit(cx);
                 self.refresh_active_diagnostics(cx);
                 self.refresh_code_actions_for_selection(window, cx);
                 self.refresh_single_line_folds(window, cx);
@@ -11112,6 +11116,7 @@ impl Editor {
     }
 
     fn handle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resume_code_lens_counts(cx);
         self.cursor_animations.clear();
         cx.emit(EditorEvent::Focused);
 

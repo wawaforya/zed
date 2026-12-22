@@ -211,6 +211,7 @@ pub(crate) struct GetImplementations {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GetReferences {
     pub position: PointUtf16,
+    pub exclude_declaration: bool,
 }
 
 #[derive(Debug)]
@@ -2297,7 +2298,7 @@ impl LspCommand for GetReferences {
             work_done_progress_params: Default::default(),
             partial_result_params: Default::default(),
             context: lsp::ReferenceContext {
-                include_declaration: true,
+                include_declaration: !self.exclude_declaration,
             },
         })
     }
@@ -2347,6 +2348,7 @@ impl LspCommand for GetReferences {
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::GetReferences {
         proto::GetReferences {
             project_id,
+            exclude_declaration: self.exclude_declaration,
             buffer_id: buffer.remote_id().into(),
             position: Some(language::proto::serialize_anchor(
                 &buffer.anchor_before(self.position),
@@ -2372,6 +2374,7 @@ impl LspCommand for GetReferences {
             .await?;
         Ok(Self {
             position: buffer.read_with(&cx, |buffer, _| position.to_point_utf16(buffer)),
+            exclude_declaration: message.exclude_declaration,
         })
     }
 

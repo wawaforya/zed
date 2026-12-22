@@ -257,7 +257,9 @@ impl Editor {
                 })
             }
             CodeActionsItem::CodeAction { action, provider } => {
-                if code_lens::try_handle_client_command(&action, self, &workspace, window, cx) {
+                if self.try_open_code_lens_picker(&action, &workspace, window, cx)
+                    || code_lens::try_handle_client_command(&action, self, &workspace, window, cx)
+                {
                     return Some(Task::ready(Ok(())));
                 }
 

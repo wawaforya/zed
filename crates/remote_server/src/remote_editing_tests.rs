@@ -3368,6 +3368,83 @@ async fn test_remote_per_server_refresh_queries_only_the_refreshed_server(
 }
 
 #[gpui::test]
+async fn test_remote_code_lens_counts(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code"), json!({"lib.rs": "trait Foo {}"}))
+        .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let capabilities = lsp::ServerCapabilities {
+        document_symbol_provider: Some(lsp::OneOf::Left(true)),
+        references_provider: Some(lsp::OneOf::Left(true)),
+        implementation_provider: Some(lsp::ImplementationProviderCapability::Simple(true)),
+        ..Default::default()
+    };
+    project.update(cx, |project, _| {
+        project.languages().add(rust_lang());
+        project.languages().register_fake_lsp_adapter(
+            "Rust",
+            FakeLspAdapter {
+                name: "rust-analyzer",
+                capabilities: capabilities.clone(),
+                ..Default::default()
+            },
+        );
+    });
+    let mut servers = server_cx.update(|cx| {
+        headless.read(cx).languages.register_fake_lsp_server(
+            LanguageServerName("rust-analyzer".into()), capabilities,
+            Some(Box::new(|server| {
+                server.set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(|_, _| async {
+                    let range = lsp::Range::new(lsp::Position::new(0, 6), lsp::Position::new(0, 9));
+                    let symbol = serde_json::from_value(json!({
+                        "name": "Foo", "kind": lsp::SymbolKind::INTERFACE, "range": range, "selectionRange": range
+                    }))?;
+                    Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![symbol])))
+                });
+                server.set_request_handler::<lsp::request::References, _, _>(|params, _| async move {
+                    assert!(!params.context.include_declaration);
+                    assert_eq!(params.text_document_position.position.character, 6);
+                    let target = lsp::Location::new("file:///unopened.rs".parse().expect("file URI"), lsp::Range::default());
+                    Ok(Some(vec![target.clone(), target]))
+                });
+                server.set_request_handler::<lsp::request::GotoImplementation, _, _>(|_, _| async {
+                    Ok(Some(lsp::GotoDefinitionResponse::Array(Vec::new())))
+                });
+            })),
+        )
+    });
+    let root = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code"), true, cx)
+        })
+        .await
+        .expect("worktree")
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((root, rel_path("lib.rs")), cx)
+        })
+        .await
+        .expect("open buffer");
+    let _server = servers.next().await.expect("language server");
+    cx.run_until_parked();
+    let cursor = buffer.read_with(cx, |buffer, _| buffer.anchor_before(7));
+    let actions = project
+        .update(cx, |project, cx| {
+            project.code_lens_actions(&buffer, cursor..cursor, cx)
+        })
+        .await
+        .expect("remote counts")
+        .expect("code lenses");
+    let titles: Vec<_> = actions
+        .iter()
+        .map(|action| action.lsp_action.title())
+        .collect();
+    assert_eq!(titles, ["1 reference", "0 implementations"]);
+}
+
+#[gpui::test]
 async fn test_remote_code_lens_resolve(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     cx.update(|cx| {
         let settings_store = SettingsStore::test(cx);

@@ -2796,6 +2796,20 @@ impl LspAdapter for PyreflyLspAdapter {
         language == "Python"
     }
 
+    async fn initialization_options(
+        self: Arc<Self>,
+        _: &Arc<dyn LspAdapterDelegate>,
+        _: &mut AsyncApp,
+    ) -> Result<Option<Value>> {
+        // Pyrefly checks client support separately from the reference lens preference.
+        Ok(Some(json!({
+            "pyrefly": {
+                "supportsReferencesCodeLens": true,
+                "referencesCodeLens": true
+            }
+        })))
+    }
+
     async fn process_completions(&self, _items: &mut [lsp::CompletionItem]) {}
 
     async fn label_for_completion(

@@ -1219,6 +1219,7 @@ impl Editor {
         }
 
         self.display_map.update(cx, update);
+        self.resolve_visible_code_lenses(cx);
 
         if auto_scroll {
             self.request_autoscroll(Autoscroll::fit(), cx);

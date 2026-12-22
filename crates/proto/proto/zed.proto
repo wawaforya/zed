@@ -532,7 +532,9 @@ message Envelope {
     StageRemoteCommand stage_remote_command = 507;
     StageRemoteCommandResponse stage_remote_command_response = 508;
     ReleaseStagedCommand release_staged_command = 509;
-    UpdateProjectCustomization update_project_customization = 510; // current max
+    UpdateProjectCustomization update_project_customization = 510;
+    GetCodeLensCount get_code_lens_count = 511;
+    GetCodeLensCountResponse get_code_lens_count_response = 512; // current max
   }
 
   reserved 87 to 88;

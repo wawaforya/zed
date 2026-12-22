@@ -7,7 +7,9 @@ use editor::actions::{
     FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation, GoToTypeDefinition,
 };
 use editor::hover_links::{HoverLink, OpenDefinitionLocations};
-use editor::{Editor, EditorSettings, GotoDefinitionKind, OpenResultsIn};
+use editor::{
+    CodeLensPicker, CodeLensTarget, Editor, EditorSettings, GotoDefinitionKind, OpenResultsIn,
+};
 use file_icons::FileIcons;
 use fuzzy::StringMatchCandidate;
 use gpui::{
@@ -30,7 +32,45 @@ use workspace::pane::NavigationEntry;
 use workspace::{ModalView, Toast, Workspace};
 
 pub fn init(cx: &mut App) {
+    cx.set_global(CodeLensPicker(open_code_lens_picker));
     cx.observe_new(register).detach();
+}
+
+fn open_code_lens_picker(
+    target: CodeLensTarget,
+    query: Task<anyhow::Result<Vec<Location>>>,
+    workspace: &Entity<Workspace>,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> Task<()> {
+    let kind = match target {
+        CodeLensTarget::References => LspPickerKind::References,
+        CodeLensTarget::Implementations => LspPickerKind::Implementation,
+        CodeLensTarget::Locations => LspPickerKind::Locations,
+    };
+    let workspace = workspace.downgrade();
+    cx.spawn_in(window, async move |editor, cx| {
+        let Some(matches) = picker_matches(query, kind, &editor, &workspace, cx).await else {
+            return;
+        };
+        if matches.is_empty() {
+            show_no_results_toast(&workspace, kind, cx);
+            return;
+        }
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                if workspace.has_active_modal(window, cx)
+                    || workspace.active_item_as::<Editor>(cx).as_ref() != editor.upgrade().as_ref()
+                {
+                    return;
+                }
+                let project = workspace.project().clone();
+                workspace.toggle_modal(window, cx, |window, cx| {
+                    LspLocationsPicker::new(kind, matches, project, editor, None, window, cx)
+                });
+            })
+            .log_err();
+    })
 }
 
 /// Registers handlers for the navigation actions on each full editor. When the
@@ -207,23 +247,31 @@ fn handle_definition_locations(
     });
 }
 
-/// Runs the LSP query for `kind` and returns the raw locations. Returns `None`
-/// (and reports any error) when there is nothing to query, so the caller stops
-/// without an empty-results toast. Deduplication and dropping fileless results
-/// happen later in [`build_location_matches`].
-async fn run_picker_query(
+async fn run_picker_matches(
     kind: LspPickerKind,
     editor: &WeakEntity<Editor>,
     workspace: &WeakEntity<Workspace>,
     project: &Entity<Project>,
     cx: &mut AsyncWindowContext,
-) -> Option<Vec<Location>> {
+) -> Option<Vec<LocationMatch>> {
     let query = editor
         .update(cx, |editor, cx| kind.run_query(editor, project, cx))
         .ok()
         .flatten()?;
+    picker_matches(query, kind, editor, workspace, cx).await
+}
+
+async fn picker_matches(
+    query: Task<anyhow::Result<Vec<Location>>>,
+    kind: LspPickerKind,
+    editor: &WeakEntity<Editor>,
+    workspace: &WeakEntity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> Option<Vec<LocationMatch>> {
     match query.await {
-        Ok(locations) => Some(locations),
+        Ok(locations) => editor
+            .update(cx, |_, cx| build_location_matches(&locations, cx))
+            .ok(),
         Err(error) => {
             log::error!("LSP {kind:?} query failed: {error:#}");
             workspace
@@ -232,20 +280,6 @@ async fn run_picker_query(
             None
         }
     }
-}
-
-/// Runs the query for `kind` and builds the displayable, deduped matches.
-async fn run_picker_matches(
-    kind: LspPickerKind,
-    editor: &WeakEntity<Editor>,
-    workspace: &WeakEntity<Workspace>,
-    project: &Entity<Project>,
-    cx: &mut AsyncWindowContext,
-) -> Option<Vec<LocationMatch>> {
-    let locations = run_picker_query(kind, editor, workspace, project, cx).await?;
-    editor
-        .update(cx, |_, cx| build_location_matches(&locations, cx))
-        .ok()
 }
 
 fn show_no_results_toast(
@@ -270,6 +304,7 @@ fn show_no_results_toast(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LspPickerKind {
+    Locations,
     References,
     Definition,
     Declaration,
@@ -280,6 +315,7 @@ pub enum LspPickerKind {
 impl LspPickerKind {
     fn placeholder(self) -> &'static str {
         match self {
+            LspPickerKind::Locations => "Filter locations…",
             LspPickerKind::References => "Filter references…",
             LspPickerKind::Definition => "Filter definitions…",
             LspPickerKind::Declaration => "Filter declarations…",
@@ -292,6 +328,7 @@ impl LspPickerKind {
     /// appear to silently do nothing.
     fn empty_message(self) -> &'static str {
         match self {
+            LspPickerKind::Locations => "No locations found",
             LspPickerKind::References => "No references found",
             LspPickerKind::Definition => "No definitions found",
             LspPickerKind::Declaration => "No declarations found",
@@ -309,6 +346,7 @@ impl LspPickerKind {
         cx: &mut Context<Editor>,
     ) -> Option<Task<anyhow::Result<Vec<Location>>>> {
         match self {
+            LspPickerKind::Locations => None,
             LspPickerKind::References => editor.find_all_references_locations(project, cx),
             LspPickerKind::Definition => {
                 editor.definition_locations_of_kind(GotoDefinitionKind::Symbol, cx)
@@ -967,6 +1005,281 @@ mod tests {
         }
     "#};
 
+    async fn code_lens_context(
+        mode: settings::CodeLens,
+        lenses: Vec<lsp::CodeLens>,
+        cx: &mut TestAppContext,
+    ) -> EditorLspTestContext {
+        cx.update(crate::init);
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                code_lens_provider: Some(lsp::CodeLensOptions {
+                    resolve_provider: None,
+                }),
+                references_provider: Some(lsp::OneOf::Left(true)),
+                implementation_provider: Some(lsp::ImplementationProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.lsp
+            .set_request_handler::<lsp::request::CodeLensRequest, _, _>(move |_, _| {
+                let lenses = lenses.clone();
+                async move { Ok(Some(lenses)) }
+            });
+        cx.update(|_, cx| {
+            cx.update_global::<settings::SettingsStore, _>(|settings, cx| {
+                settings.update_user_settings(cx, |settings| {
+                    settings.editor.code_lens = Some(mode);
+                    settings.editor.lsp_results_location = Some(OpenResultsIn::MultiBuffer);
+                });
+            });
+        });
+        cx.set_state(SOURCE);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.refresh().expect("refresh code lens layout");
+        cx
+    }
+
+    fn lens(row: u32, start: u32, title: &str, command: &str) -> lsp::CodeLens {
+        lsp::CodeLens {
+            range: lsp::Range::new(lsp::Position::new(row, start), lsp::Position::new(row, 11)),
+            command: Some(lsp::Command {
+                title: title.into(),
+                command: command.into(),
+                arguments: None,
+            }),
+            data: None,
+        }
+    }
+
+    fn click_lens(cx: &mut EditorLspTestContext, selector: &'static str) {
+        let position = cx
+            .debug_bounds(selector)
+            .expect("visible code lens")
+            .center();
+        cx.simulate_click(position, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn assert_lens_picker(cx: &mut EditorLspTestContext, kind: LspPickerKind, count: usize) {
+        let modal = active_picker(cx).expect("Code Lens should always preview results");
+        cx.update(|_, cx| {
+            let delegate = &modal.read(cx).picker.read(cx).delegate;
+            assert_eq!(delegate.kind, kind);
+            assert_eq!(delegate.matches.len(), count);
+        });
+        let workspace = cx.workspace.clone();
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx));
+        });
+        cx.run_until_parked();
+        assert!(active_picker(cx).is_none());
+    }
+
+    #[gpui::test]
+    async fn test_code_lens_generated_reference_picker(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                document_symbol_provider: Some(lsp::OneOf::Left(true)),
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.lsp
+            .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+                |params, _| async move {
+                    let location = lsp::Location::new(
+                        params.text_document.uri,
+                        lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 11)),
+                    );
+                    #[expect(
+                        deprecated,
+                        reason = "SymbolInformation requires initializing the legacy field"
+                    )]
+                    let symbol = lsp::SymbolInformation {
+                        name: "main()".into(),
+                        kind: lsp::SymbolKind::FUNCTION,
+                        location,
+                        tags: None,
+                        deprecated: None,
+                        container_name: None,
+                    };
+                    Ok(Some(lsp::DocumentSymbolResponse::Flat(vec![symbol])))
+                },
+            );
+        let requests = Arc::new(AtomicUsize::new(0));
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>({
+                let requests = requests.clone();
+                move |params, _| {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert!(!params.context.include_declaration);
+                        assert_eq!(
+                            params.text_document_position.position,
+                            lsp::Position::new(0, 3)
+                        );
+                        let uri = params.text_document_position.text_document.uri;
+                        Ok(Some(references(
+                            uri,
+                            &[(0, 3, 7), (2, 14, 17), (2, 14, 17)],
+                        )))
+                    }
+                }
+            });
+        cx.update(|_, cx| {
+            cx.update_global::<settings::SettingsStore, _>(|settings, cx| {
+                settings.update_user_settings(cx, |settings| {
+                    settings.editor.code_lens = Some(settings::CodeLens::On);
+                    settings.editor.lsp_results_location = Some(OpenResultsIn::MultiBuffer);
+                });
+            });
+        });
+        cx.set_state(SOURCE);
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        }
+        cx.refresh().expect("refresh code lens layout");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        click_lens(&mut cx, "code-lens-1 reference");
+        assert_lens_picker(&mut cx, LspPickerKind::References, 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        cx.assert_editor_state(SOURCE);
+    }
+
+    #[gpui::test]
+    async fn test_code_lens_single_reference_preserves_selection(cx: &mut TestAppContext) {
+        let mut cx = code_lens_context(
+            settings::CodeLens::On,
+            vec![lens(0, 3, "1 reference", "roslyn.client.peekReferences")],
+            cx,
+        )
+        .await;
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                assert_eq!(
+                    params.text_document_position.position,
+                    lsp::Position::new(0, 3)
+                );
+                assert!(!params.context.include_declaration);
+                let uri = params.text_document_position.text_document.uri;
+                Ok(Some(references(uri, &[(0, 3, 7), (2, 14, 17)])))
+            });
+        let selected = SOURCE.replace("aˇbc", "«abcˇ»");
+        cx.set_selections_state(&selected);
+        click_lens(&mut cx, "code-lens-1 reference");
+        assert_lens_picker(&mut cx, LspPickerKind::References, 1);
+        cx.assert_editor_state(&selected);
+    }
+
+    #[gpui::test]
+    async fn test_code_lens_rust_whole_item_targets_identifier(cx: &mut TestAppContext) {
+        let mut item = lens(0, 0, "1 reference", "rust-analyzer.showReferences");
+        item.command.as_mut().expect("lens command").arguments = Some(vec![
+            "file:///file.rs".into(),
+            r#"{"line":0,"character":3}"#.parse().expect("LSP position"),
+        ]);
+        let mut cx = code_lens_context(settings::CodeLens::On, vec![item], cx).await;
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                let position = params.text_document_position;
+                assert_eq!(position.position, lsp::Position::new(0, 3));
+                Ok(Some(references(position.text_document.uri, &[(2, 14, 17)])))
+            });
+        click_lens(&mut cx, "code-lens-1 reference");
+        assert_lens_picker(&mut cx, LspPickerKind::References, 1);
+        cx.assert_editor_state(SOURCE);
+    }
+
+    #[gpui::test]
+    async fn test_code_lens_same_row_implementations_and_references(cx: &mut TestAppContext) {
+        let mut cx = code_lens_context(
+            settings::CodeLens::On,
+            vec![
+                lens(0, 3, "2 references", "editor.action.showReferences"),
+                lens(0, 3, "1 implementation", "editor.action.showReferences"),
+            ],
+            cx,
+        )
+        .await;
+        cx.lsp
+            .set_request_handler::<lsp::request::GotoImplementation, _, _>(
+                async move |params, _| {
+                    let position = params.text_document_position_params;
+                    assert_eq!(position.position, lsp::Position::new(0, 3));
+                    Ok(Some(lsp::GotoDefinitionResponse::Array(references(
+                        position.text_document.uri,
+                        &[(0, 3, 7), (2, 14, 17)],
+                    ))))
+                },
+            );
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                let uri = params.text_document_position.text_document.uri;
+                Ok(Some(references(uri, &[(1, 8, 11), (2, 14, 17)])))
+            });
+        click_lens(&mut cx, "code-lens-1 implementation");
+        assert_lens_picker(&mut cx, LspPickerKind::Implementation, 1);
+        click_lens(&mut cx, "code-lens-2 references");
+        assert_lens_picker(&mut cx, LspPickerKind::References, 2);
+        cx.assert_editor_state(SOURCE);
+    }
+
+    #[gpui::test]
+    async fn test_code_lens_empty_implementations_do_not_navigate(cx: &mut TestAppContext) {
+        let mut cx = code_lens_context(
+            settings::CodeLens::On,
+            vec![lens(0, 3, "0 implementations", "java.show.implementations")],
+            cx,
+        )
+        .await;
+        let requests = Arc::new(AtomicUsize::new(0));
+        cx.lsp
+            .set_request_handler::<lsp::request::GotoImplementation, _, _>({
+                let requests = requests.clone();
+                move |_, _| {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(None) }
+                }
+            });
+        click_lens(&mut cx, "code-lens-0 implementations");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(active_picker(&mut cx).is_none());
+        cx.assert_editor_state(SOURCE);
+    }
+
+    #[gpui::test]
+    async fn test_code_lens_menu_pyrefly_references(cx: &mut TestAppContext) {
+        let mut cx = code_lens_context(
+            settings::CodeLens::Menu,
+            vec![lens(1, 8, "1 reference", "pyrefly.showReferences")],
+            cx,
+        )
+        .await;
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                assert_eq!(
+                    params.text_document_position.position,
+                    lsp::Position::new(1, 8)
+                );
+                let uri = params.text_document_position.text_document.uri;
+                Ok(Some(references(uri, &[(2, 14, 17)])))
+            });
+        cx.dispatch_action(editor::actions::ToggleCodeActions::default());
+        cx.dispatch_action(editor::actions::ConfirmCodeAction::default());
+        assert_lens_picker(&mut cx, LspPickerKind::References, 1);
+        cx.assert_editor_state(SOURCE);
+    }
+
     #[gpui::test]
     async fn test_multiple_references_open_picker(cx: &mut TestAppContext) {
         let mut cx = rust_cx(
@@ -980,6 +1293,7 @@ mod tests {
         cx.set_state(SOURCE);
         cx.lsp
             .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                assert!(params.context.include_declaration);
                 let uri = params.text_document_position.text_document.uri;
                 Ok(Some(references(uri, &[(1, 8, 11), (2, 14, 17)])))
             });

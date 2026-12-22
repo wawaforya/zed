@@ -84,6 +84,19 @@ message GetReferences {
   uint64 buffer_id = 2;
   Anchor position = 3;
   repeated VectorClockEntry version = 4;
+  bool exclude_declaration = 5;
+}
+
+message GetCodeLensCount {
+  uint64 project_id = 1;
+  uint64 buffer_id = 2;
+  PointUtf16 position = 3;
+  repeated VectorClockEntry version = 4;
+  bool implementations = 5;
+}
+
+message GetCodeLensCountResponse {
+  optional uint32 count = 1;
 }
 
 message GetReferencesResponse {

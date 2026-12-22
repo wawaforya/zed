@@ -11,6 +11,7 @@
 //! Most of the interesting work happens at the local layer, as bulk of the complexity is with managing the lifecycle of language servers. The actual implementation of the LSP protocol is handled by [`lsp`] crate.
 pub mod clangd_ext;
 pub mod code_lens;
+pub mod code_lens_counts;
 mod document_colors;
 mod document_links;
 mod document_symbols;
@@ -4983,6 +4984,8 @@ pub struct LspStore {
         HashMap<LanguageServerId, dynamic_registration::TextDocumentRegistrations>,
     semantic_token_config: SemanticTokenConfig,
     lsp_data: HashMap<BufferId, BufferLspData>,
+    count_limits: HashMap<LanguageServerId, Arc<async_lock::Semaphore>>,
+    count_epoch: u64,
     buffer_reload_tasks: HashMap<BufferId, Task<anyhow::Result<()>>>,
     next_hint_id: Arc<AtomicUsize>,
 }
@@ -5229,6 +5232,7 @@ impl LspStore {
         client.add_entity_request_handler(Self::handle_lsp_get_completions);
         client.add_entity_request_handler(Self::handle_lsp_command::<GetDocumentHighlights>);
         client.add_entity_request_handler(Self::handle_lsp_command::<GetDocumentSymbols>);
+        client.add_entity_request_handler(Self::handle_code_lens_count);
         client.add_entity_request_handler(Self::handle_lsp_command::<PrepareRename>);
         client.add_entity_request_handler(|lsp_store, envelope, cx| {
             Self::handle_routed_lsp_command::<PerformRename>(lsp_store, envelope, cx, |request| {
@@ -5388,6 +5392,8 @@ impl LspStore {
             lsp_server_text_document_registrations: HashMap::default(),
             semantic_token_config: SemanticTokenConfig::new(cx),
             lsp_data: HashMap::default(),
+            count_limits: HashMap::default(),
+            count_epoch: 0,
             buffer_reload_tasks: HashMap::default(),
             next_hint_id: Arc::default(),
             active_entry: None,
@@ -5456,6 +5462,8 @@ impl LspStore {
             semantic_token_config: SemanticTokenConfig::new(cx),
             next_hint_id: Arc::default(),
             lsp_data: HashMap::default(),
+            count_limits: HashMap::default(),
+            count_epoch: 0,
             buffer_reload_tasks: HashMap::default(),
             active_entry: None,
 
@@ -5644,6 +5652,7 @@ impl LspStore {
     ) {
         match event {
             language::BufferEvent::Edited { .. } => {
+                self.count_epoch = self.count_epoch.wrapping_add(1);
                 self.on_buffer_edited(buffer, cx);
             }
 
@@ -5655,6 +5664,7 @@ impl LspStore {
             }
 
             language::BufferEvent::Saved => {
+                self.count_epoch = self.count_epoch.wrapping_add(1);
                 self.on_buffer_saved(buffer, cx);
             }
 
@@ -7997,10 +8007,14 @@ impl LspStore {
         &mut self,
         buffer: &Entity<Buffer>,
         position: PointUtf16,
+        include_declaration: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<Location>>>> {
+        let request = GetReferences {
+            position,
+            exclude_declaration: !include_declaration,
+        };
         if let Some((upstream_client, project_id)) = self.upstream_client() {
-            let request = GetReferences { position };
             if !self.is_capable_for_proto_request(buffer, &request, cx) {
                 return Task::ready(Ok(None));
             }
@@ -8025,7 +8039,7 @@ impl LspStore {
                 };
 
                 let locations = join_all(responses.payload.into_iter().map(|lsp_response| {
-                    GetReferences { position }.response_from_proto(
+                    request.response_from_proto(
                         lsp_response.response,
                         lsp_store.clone(),
                         buffer.clone(),
@@ -8042,12 +8056,8 @@ impl LspStore {
                 Ok(Some(locations))
             })
         } else {
-            let references_task = self.request_multiple_lsp_locally(
-                buffer,
-                Some(position),
-                GetReferences { position },
-                cx,
-            );
+            let references_task =
+                self.request_multiple_lsp_locally(buffer, Some(position), request, cx);
             cx.background_spawn(async move {
                 Ok(Some(
                     references_task
@@ -14822,6 +14832,7 @@ impl LspStore {
     }
 
     fn cleanup_lsp_data(&mut self, for_server: LanguageServerId) {
+        self.count_limits.remove(&for_server);
         self.lsp_server_capabilities.remove(&for_server);
         self.lsp_server_initial_capabilities.remove(&for_server);
         self.lsp_server_text_document_registrations

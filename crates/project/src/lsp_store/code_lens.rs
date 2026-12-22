@@ -38,7 +38,16 @@ use crate::{
 /// order, which is how callers recover a stable render order without
 /// paying for an ordered map.
 #[derive(Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct CodeLensActionId(u64);
+pub enum CodeLensActionId {
+    Server(u64),
+    Supplemental(usize, super::code_lens_counts::CodeLensTarget),
+}
+
+impl CodeLensActionId {
+    pub fn is_supplemental(self) -> bool {
+        matches!(self, Self::Supplemental(..))
+    }
+}
 
 pub type CodeLensActions = HashMap<CodeLensActionId, CodeAction>;
 
@@ -49,6 +58,7 @@ pub type CodeLensResolveTask = Shared<Task<Option<(CodeLensActionId, CodeAction)
 
 #[derive(Debug, Default)]
 pub(super) struct CodeLensData {
+    pub(super) counts: super::code_lens_counts::CountCache,
     pub(super) lens: HashMap<LanguageServerId, CodeLensActions>,
     fetched_servers: HashSet<LanguageServerId>,
     pub(super) next_id: u64,
@@ -58,6 +68,7 @@ pub(super) struct CodeLensData {
 
 impl CodeLensData {
     pub(super) fn remove_server_data(&mut self, server_id: LanguageServerId) {
+        self.counts = Default::default();
         self.lens.remove(&server_id);
         self.fetched_servers.remove(&server_id);
         self.resolving.retain(|(s, _), _| *s != server_id);
@@ -68,6 +79,7 @@ impl CodeLensData {
         match for_server {
             Some(server_id) => self.remove_server_data(server_id),
             None => {
+                self.counts = Default::default();
                 self.lens.clear();
                 self.fetched_servers.clear();
                 self.resolving.clear();
@@ -237,7 +249,7 @@ impl LspStore {
                                     let mut cache = CodeLensActions::default();
                                     cache.reserve(actions.len());
                                     for action in actions {
-                                        let id = CodeLensActionId(code_lens.next_id);
+                                        let id = CodeLensActionId::Server(code_lens.next_id);
                                         code_lens.next_id += 1;
                                         cache.insert(id, action);
                                     }
@@ -542,10 +554,9 @@ impl Project {
             lsp_store.update(cx, |lsp_store, cx| lsp_store.code_lens_actions(buffer, cx));
         let buffer = buffer.clone();
         cx.spawn(async move |_, cx| {
-            let Some(mut tagged) = fetch_task.await? else {
-                return Ok(None);
-            };
+            let mut tagged = fetch_task.await.log_err().flatten().unwrap_or_default();
             let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+            let version = snapshot.version().clone();
             tagged.retain(|_, action| {
                 range.start.cmp(&action.range.start, &snapshot).is_ge()
                     && range.end.cmp(&action.range.end, &snapshot).is_le()
@@ -564,10 +575,39 @@ impl Project {
                     *slot = resolved;
                 }
             }
+            if buffer.read_with(cx, |buffer, _| buffer.version()) != version {
+                return Ok(None);
+            }
+            let counts = lsp_store.update(cx, |store, cx| {
+                store.supplemental_code_lenses(
+                    &buffer,
+                    super::code_lens_counts::CountScope::Selection(
+                        range.to_offset(buffer.read(cx)),
+                    ),
+                    &tagged,
+                    cx,
+                )
+            });
+            if let Some(counts) = counts.await.log_err() {
+                tagged.extend(counts);
+            }
+            if buffer.read_with(cx, |buffer, _| buffer.version()) != version {
+                return Ok(None);
+            }
             // Sort by id to recover server-emit order at the menu boundary.
             let mut entries: Vec<_> = tagged.into_iter().collect();
             entries.sort_by_key(|(id, _)| *id);
-            Ok(Some(entries.into_iter().map(|(_, a)| a).collect()))
+            let mut shown = HashSet::default();
+            let actions = entries
+                .into_iter()
+                .map(|(_, action)| action)
+                .filter(|action| {
+                    !action.lsp_action.title().trim().is_empty()
+                        && super::code_lens_counts::count_key(action, &snapshot)
+                            .is_none_or(|key| shown.insert(key))
+                })
+                .collect();
+            Ok(Some(actions))
         })
     }
 }

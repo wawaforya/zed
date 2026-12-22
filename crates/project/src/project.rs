@@ -4604,10 +4604,20 @@ impl Project {
         position: T,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<Location>>>> {
+        self.references_with_declaration(buffer, position, true, cx)
+    }
+
+    pub fn references_with_declaration<T: ToPointUtf16>(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        position: T,
+        include_declaration: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Vec<Location>>>> {
         let position = position.to_point_utf16(buffer.read(cx));
         let guard = self.retain_remotely_created_models(cx);
         let task = self.lsp_store.update(cx, |lsp_store, cx| {
-            lsp_store.references(buffer, position, cx)
+            lsp_store.references(buffer, position, include_declaration, cx)
         });
         cx.background_spawn(async move {
             let result = task.await;
